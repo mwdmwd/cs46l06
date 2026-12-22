@@ -1,7 +1,9 @@
 import fcntl
+import io
 import struct
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -140,3 +142,93 @@ class DescriptorTests(unittest.TestCase):
             desc = COMPACT
             with self.assertRaisesRegex(RuntimeError, "Unexpected USB device"):
                 cs46l06.verify(dev.fileno())
+
+
+class CommandTests(unittest.TestCase):
+    # Captured A2155 input reports, including the report ID.
+    FACTORY = bytes.fromhex("02 33 00 00 01 00 03 00 01 00 00") + bytes(53)
+    HEADSET = bytes.fromhex("02 09 00 00 01 00 04 00 00 00 00 00") + bytes(52)
+    EQ = bytes.fromhex("02 0c 00 00 01 00 04 00 01 01 01 01") + bytes(52)
+
+    def command(self, mode: str, *replies: bytes) -> str:
+        self.sent: list[bytes] = []
+
+        def write(fd: int, data: bytes) -> int:
+            self.sent.append(data)
+            return len(data)
+
+        # Each transaction checks for pending reports before writing.
+        reads = [it for frame in replies for it in (iter(()), iter([frame]))]
+        with (
+            patch.object(cs46l06, "receive", side_effect=reads),
+            patch("cs46l06.os.write", write),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            cs46l06.run(42, mode, 2, False)
+        return output.getvalue()
+
+    def test_headset_id(self) -> None:
+        output = self.command("headset-id", self.HEADSET)
+        self.assertEqual(self.sent, [bytes.fromhex("01 09") + bytes(62)])
+        self.assertIn("iPHS ID 0x00000000, no headset ID in the low word", output)
+
+    def test_headset_fields(self) -> None:
+        word = 1 | (2 << 3) | (3 << 6) | (4 << 9) | (1 << 12)
+        reply = self.HEADSET[:8] + struct.pack("<HH", word, 0xABCD) + bytes(52)
+        output = self.command("headset-id", reply)
+        self.assertIn("0xabcd18d1, tones [1, 2, 3, 4], bit 12 1", output)
+
+    def test_disable_eq(self) -> None:
+        output = self.command("disable-eq", self.FACTORY, self.EQ)
+        self.assertEqual(
+            self.sent,
+            [
+                cs46l06.QUERY,
+                bytes.fromhex("01 0c 00 00 00 00 08 00 00 01 00 01 00 01 00 00") + bytes(48),
+            ],
+        )
+        self.assertIn("acknowledged (01 01 01 01)", output)
+        self.assertNotIn("EQ48Flat", output)
+
+    def test_eq_status(self) -> None:
+        # Readbacks at power-on and after selecting the three paths individually.
+        for flags in ((0, 0, 0), (0, 1, 0), (0, 1, 1), (1, 1, 1)):
+            with self.subTest(flags=flags):
+                reply = bytearray(bytes.fromhex("02 0d 00 00 01 00 14 00") + bytes(56))
+                reply[8], reply[13], reply[18] = flags
+                output = self.command("eq-status", bytes(reply))
+                self.assertEqual(self.sent, [bytes.fromhex("01 0d") + bytes(62)])
+                self.assertEqual(
+                    output.strip(),
+                    f"EQ48Flat={flags[0]}, EQ192Flat={flags[1]}, EQMicFlat={flags[2]}",
+                )
+
+    def test_eq_status_requires_full_payload(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "Expected 20 payload bytes"):
+            self.command("eq-status", bytes.fromhex("02 0d") + self.EQ[2:])
+
+    def test_unknown_profile_blocks_settings(self) -> None:
+        for mode in ("disable-eq", "eu-on", "eu-off"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(RuntimeError, "factory profile"):
+                self.command(mode, self.FACTORY[:8] + bytes(56))
+            self.assertEqual(self.sent, [cs46l06.QUERY])
+
+    def test_invalid_eq_ack_is_not_retried(self) -> None:
+        for reply in (
+            self.HEADSET,
+            self.EQ[:-1],
+            self.EQ[:4] + bytes(60),
+            self.EQ[:6] + b"\x03" + self.EQ[7:],
+        ):
+            with (
+                self.subTest(reply=reply),
+                self.assertRaisesRegex(RuntimeError, "EQ state unconfirmed"),
+            ):
+                self.command("disable-eq", self.FACTORY, reply)
+            self.assertEqual(self.sent, [cs46l06.QUERY, cs46l06.DISABLE_EQ])
+
+    def test_gain_ack_still_has_no_payload(self) -> None:
+        ack = bytes.fromhex("02 17 01 00 01 00 00 00") + bytes(56)
+        self.assertIn("EU mode ON", self.command("eu-on", self.FACTORY, ack))
+        with self.assertRaisesRegex(RuntimeError, "Expected 0 payload bytes"):
+            self.command("eu-on", self.FACTORY, ack[:6] + b"\x04" + ack[7:])

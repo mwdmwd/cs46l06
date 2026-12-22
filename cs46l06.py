@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Control the Apple USB-C headphone adapter's EU gain setting via Linux hidraw.
+"""Query and control the Apple USB-C headphone adapter via Linux hidraw.
 
 Tested on A2155 (05ac:110a, bcdDevice 26.50) from a cold plug.
 
 The adapter reports its factory default (0x33). The runtime setting (0x17)
 resets on power loss. Lower the playback volume before disabling EU mode.
+
+The experimental --disable-eq requests flat EQ. Cycling USB power cleared
+the flags reported by --eq-status on the tested A2155.
 """
 
 import argparse
@@ -20,10 +23,23 @@ from pathlib import Path
 
 import hid_descriptor as hid
 
-QUERY = bytes.fromhex("01 33") + bytes(62)  # includes the report ID
+# All requests include output report ID 1.
+HEADSET_ID = bytes.fromhex("01 09") + bytes(62)
+# AppleUSBAudio's DisableL06EQ sends an eight-byte payload at offset 8.
+DISABLE_EQ = bytes.fromhex("01 0c 00 00 00 00 08 00  00 01 00 01 00 01 00 00") + bytes(48)
+EQ_STATUS = bytes.fromhex("01 0d") + bytes(62)
+QUERY = bytes.fromhex("01 33") + bytes(62)
 GAIN = {
     "eu-off": bytes.fromhex("01 17 00 00") + bytes(60),
     "eu-on": bytes.fromhex("01 17 01 00") + bytes(60),
+}
+REPLY_SIZES = {
+    HEADSET_ID: 4,
+    DISABLE_EQ: 4,
+    EQ_STATUS: 20,
+    QUERY: 3,
+    GAIN["eu-off"]: 0,
+    GAIN["eu-on"]: 0,
 }
 HIDROOT = Path("/sys/bus/hid/devices")
 # linux/hidraw.h, asm-generic ioctl encoding (x86, ARM, arm64, etc.)
@@ -134,6 +150,7 @@ def receive(
 
 
 def transact(fd: int, request: bytes, seconds: float, verbose: bool) -> bytes:
+    expected = REPLY_SIZES[request]
     # Numbered HID reports include their ID. Require the exact opcode and
     # argument echo, especially for EU-on, where an old EU-off ACK is invalid.
     if next(receive(fd, 0.2, "PRE", verbose), None) is not None:
@@ -153,7 +170,6 @@ def transact(fd: int, request: bytes, seconds: float, verbose: bool) -> bytes:
         raise RuntimeError(f"Unexpected reply header {frame[:4].hex(' ')}.")
     if status != 1:
         raise RuntimeError(f"Command 0x{opcode:02x} returned status 0x{status:04x}.")
-    expected = 3 if request == QUERY else 0
     if size != expected:
         raise RuntimeError(f"Expected {expected} payload bytes, received {size}.")
     return frame[8 : 8 + size]
@@ -175,13 +191,37 @@ def run(fd: int, mode: str, seconds: float, verbose: bool) -> None:
             raise RuntimeError(f"Unexpected GET_REPORT length {n}")
         print(f"GET_REPORT [{n}], possibly stale:", buf[:n].hex(" "))
         return
+    if mode == "headset-id":
+        data = transact(fd, HEADSET_ID, seconds, verbose)
+        headset = int.from_bytes(data, "little")
+        # A headset with a detected microphone can still report zero.
+        if headset & 0xFFFF:
+            tones = [(headset >> shift) & 7 for shift in (0, 3, 6, 9)]
+            print(f"iPHS ID 0x{headset:08x}, tones {tones}, bit 12 {(headset >> 12) & 1}.")
+        else:
+            print(f"iPHS ID 0x{headset:08x}, no headset ID in the low word.")
+        return
+    if mode == "eq-status":
+        data = transact(fd, EQ_STATUS, seconds, verbose)
+        # The three selectors in Apple's request independently set these bytes.
+        # The other 17 bytes have no established meaning.
+        print(f"EQ48Flat={data[0]}, EQ192Flat={data[5]}, EQMicFlat={data[10]}")
+        return
     data = transact(fd, QUERY, seconds, verbose)
     if mode == "query":
         state = "ON" if data[0] & 1 else "OFF"
         print(f"Factory EU mode: {state} ({data.hex(' ')})")
         return
     if data != bytes.fromhex("01 00 00"):
-        raise RuntimeError(f"Unrecognised factory profile {data.hex(' ')}. Gain unchanged.")
+        raise RuntimeError(f"Unrecognised factory profile {data.hex(' ')}. Settings unchanged.")
+    if mode == "disable-eq":
+        try:
+            data = transact(fd, DISABLE_EQ, seconds, verbose)
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError(f"{exc} EQ state unconfirmed.") from exc
+        # Even a single selector returned 01 01 01 01. Only 0x0d tracked the changes.
+        print(f"Flat EQ request acknowledged ({data.hex(' ')}). Read back with --eq-status.")
+        return
     try:
         transact(fd, GAIN[mode], seconds, verbose)
     except (OSError, RuntimeError) as exc:
@@ -203,6 +243,9 @@ def main() -> int:
     for name, help_text in [
         ("list", "list matching vendor HID nodes"),
         ("query", "show factory EU mode (independent of current gain)"),
+        ("headset-id", "read the iPHS headset ID (zero is possible with a headset attached)"),
+        ("eq-status", "read the three flat EQ flags (experimental)"),
+        ("disable-eq", "request flat EQ for playback and microphone (experimental)"),
         ("eu-off", "disable EU mode for this session (+6 dB)"),
         ("eu-on", "restore factory gain on the A2155"),
         ("listen", "listen passively for input reports (default)"),
