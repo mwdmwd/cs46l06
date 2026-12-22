@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Control the Apple USB-C headphone adapter's EU gain setting via Linux hidraw.
+
+Tested on A2155 (05ac:110a, bcdDevice 26.50) from a cold plug.
+
+The adapter reports its factory default (0x33). The runtime setting (0x17)
+resets on power loss. Lower the playback volume before disabling EU mode.
+"""
+
+import argparse
+import fcntl
+import os
+import select
+import stat
+import struct
+import sys
+import time
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+
+import hid_descriptor as hid
+
+QUERY = bytes.fromhex("01 33") + bytes(62)  # includes the report ID
+GAIN = {
+    "eu-off": bytes.fromhex("01 17 00 00") + bytes(60),
+    "eu-on": bytes.fromhex("01 17 01 00") + bytes(60),
+}
+HIDROOT = Path("/sys/bus/hid/devices")
+# linux/hidraw.h, asm-generic ioctl encoding (x86, ARM, arm64, etc.)
+HIDIOCGRAWINFO = 0x80084803
+HIDIOCGRDESCSIZE = 0x80044801
+HIDIOCGRDESC = 0x90044802
+HIDIOCGINPUT64 = 0xC040480A
+HID_MAX_DESCRIPTOR_SIZE = 4096
+
+
+def matches_descriptor(desc: bytes | bytearray) -> bool:
+    """Require both 63-byte reports in the adapter's vendor application."""
+    if len(desc) >= HID_MAX_DESCRIPTOR_SIZE:
+        return False  # hidraw cannot fetch this descriptor for verification.
+    try:
+        descriptor = hid.parse(desc)
+    except ValueError:
+        return False
+
+    payload = hid.Report(data_bits=63 * 8)
+    matched = False
+    for collection in descriptor.collections:
+        vendor = (
+            collection.kind == hid.APPLICATION
+            and collection.usage_page == 0xFF00
+            and collection.usage == 1
+        )
+        if vendor and matched:
+            return False  # Ambiguous vendor application.
+        output = collection.outputs.get(1)
+        reply = collection.inputs.get(2)
+        if output is None and reply is None:
+            continue
+        # Report IDs are shared across collections. Both must belong here in full.
+        if not vendor or output != payload or reply != payload:
+            return False
+        matched = True
+    return matched
+
+
+def devices() -> list[Path]:
+    candidates = []
+    for dev in HIDROOT.glob("0003:05AC:110A.*"):
+        if matches_descriptor((dev / "report_descriptor").read_bytes()):
+            for node in (dev / "hidraw").glob("hidraw[0-9]*"):
+                candidates.append(Path("/dev") / node.name)
+    return sorted(candidates)
+
+
+def locate(candidates: Sequence[Path], device: Path | None) -> Path:
+    if device is not None:
+        if device not in candidates:
+            raise RuntimeError(f"{device} is not a matching Apple adapter. Try --list.")
+        return device
+    if len(candidates) > 1:
+        raise RuntimeError(
+            "Multiple adapters found. Use --device with one of " + ", ".join(map(str, candidates))
+        )
+    if not candidates:
+        raise RuntimeError(
+            "No matching 05ac:110a vendor interface. "
+            "Check hidraw support, permissions and connected adapters."
+        )
+    return candidates[0]
+
+
+def verify(fd: int) -> None:
+    # Re-check the opened device so a disconnect/reconnect race can't
+    # redirect a report to the consumer controls or a different product.
+    if not stat.S_ISCHR(os.fstat(fd).st_mode):
+        raise RuntimeError("Not a character device")
+    info = bytearray(8)
+    fcntl.ioctl(fd, HIDIOCGRAWINFO, info, True)
+    if struct.unpack("=IHH", info) != (3, 0x05AC, 0x110A):
+        raise RuntimeError("Unexpected USB device")
+    size = bytearray(4)
+    fcntl.ioctl(fd, HIDIOCGRDESCSIZE, size, True)
+    length = struct.unpack("=I", size)[0]
+    if not 0 < length < HID_MAX_DESCRIPTOR_SIZE:
+        raise RuntimeError("Unexpected report descriptor size")
+    desc = size + bytearray(HID_MAX_DESCRIPTOR_SIZE)
+    fcntl.ioctl(fd, HIDIOCGRDESC, desc, True)
+    if not matches_descriptor(desc[4 : 4 + length]):
+        raise RuntimeError("Unexpected report descriptor")
+
+
+def receive(
+    fd: int, seconds: float, label: str, verbose: bool, *, passive: bool = False
+) -> Iterator[bytes]:
+    end = time.monotonic() + seconds
+    while True:
+        remain = end - time.monotonic()
+        if remain <= 0 or not select.select([fd], [], [], remain)[0]:
+            return
+        try:
+            frame = os.read(fd, 4096)
+        except BlockingIOError:
+            continue
+        if not frame:
+            raise RuntimeError("Disconnected")
+        if verbose:
+            print(
+                f"{label} [{len(frame)}] {frame.hex(' ')}",
+                file=sys.stdout if passive else sys.stderr,
+                flush=True,
+            )
+        yield frame
+
+
+def transact(fd: int, request: bytes, seconds: float, verbose: bool) -> bytes:
+    # Numbered HID reports include their ID. Require the exact opcode and
+    # argument echo, especially for EU-on, where an old EU-off ACK is invalid.
+    if next(receive(fd, 0.2, "PRE", verbose), None) is not None:
+        raise RuntimeError("Unsolicited report pending. Skipping write.")
+    if verbose:
+        print("OUT [64]", request.hex(" "), file=sys.stderr, flush=True)
+    count = os.write(fd, request)
+    if count != len(request):
+        raise RuntimeError(f"Short write ({count} bytes), no retry")
+    frame = next(receive(fd, seconds, "IN", verbose), None)
+    if frame is None:
+        raise RuntimeError(f"No reply to 0x{request[1]:02x} within {seconds} s.")
+    if len(frame) != 64:
+        raise RuntimeError(f"Expected 64 bytes, received {len(frame)}.")
+    _, opcode, _, status, size = struct.unpack_from("<BBHHH", frame)
+    if frame[:4] != b"\x02" + request[1:4]:
+        raise RuntimeError(f"Unexpected reply header {frame[:4].hex(' ')}.")
+    if status != 1:
+        raise RuntimeError(f"Command 0x{opcode:02x} returned status 0x{status:04x}.")
+    expected = 3 if request == QUERY else 0
+    if size != expected:
+        raise RuntimeError(f"Expected {expected} payload bytes, received {size}.")
+    return frame[8 : 8 + size]
+
+
+def run(fd: int, mode: str, seconds: float, verbose: bool) -> None:
+    if mode == "listen":
+        print(f"Listening for {seconds:g} s. No output reports.", file=sys.stderr, flush=True)
+        for _ in receive(fd, seconds, "IN", True, passive=True):
+            pass
+        return
+    if mode == "get-input":
+        # Separate diagnostic only. This could be stale data. Never gate a gain
+        # change on a control-pipe read or on data from a previous invocation.
+        buf = bytearray(64)
+        buf[0] = 2
+        n = fcntl.ioctl(fd, HIDIOCGINPUT64, buf, True)
+        if not 0 < n <= 64:
+            raise RuntimeError(f"Unexpected GET_REPORT length {n}")
+        print(f"GET_REPORT [{n}], possibly stale:", buf[:n].hex(" "))
+        return
+    data = transact(fd, QUERY, seconds, verbose)
+    if mode == "query":
+        state = "ON" if data[0] & 1 else "OFF"
+        print(f"Factory EU mode: {state} ({data.hex(' ')})")
+        return
+    if data != bytes.fromhex("01 00 00"):
+        raise RuntimeError(f"Unrecognised factory profile {data.hex(' ')}. Gain unchanged.")
+    try:
+        transact(fd, GAIN[mode], seconds, verbose)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"{exc} Runtime gain unconfirmed.") from exc
+    if mode == "eu-off":
+        print("EU mode OFF (full gain).")
+    else:
+        print("EU mode ON (-6 dB, A2155 factory setting).")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    actions = parser.add_mutually_exclusive_group()
+    parser.set_defaults(mode="listen")
+    for name, help_text in [
+        ("list", "list matching vendor HID nodes"),
+        ("query", "show factory EU mode (independent of current gain)"),
+        ("eu-off", "disable EU mode for this session (+6 dB)"),
+        ("eu-on", "restore factory gain on the A2155"),
+        ("listen", "listen passively for input reports (default)"),
+        ("get-input", "read the last input report via GET_REPORT (can be stale)"),
+    ]:
+        actions.add_argument(
+            "--" + name, dest="mode", action="store_const", const=name, help=help_text
+        )
+    parser.add_argument(
+        "--device",
+        type=Path,
+        metavar="/dev/hidrawN",
+        help="select one of the nodes shown by --list",
+    )
+    parser.add_argument(
+        "-v", "--verbose", action="store_true", help="show device and full HID reports on stderr"
+    )
+    parser.add_argument(
+        "--seconds",
+        type=int,
+        choices=range(1, 61),
+        metavar="N",
+        help="listen time per reply, 1-60 seconds (default 5 passive, 2 active)",
+    )
+    args = parser.parse_args()
+    candidates = devices()
+    if args.mode == "list":
+        if args.device:
+            parser.error("--list cannot be combined with --device")
+        for path in candidates:
+            print(path)
+        return 0 if candidates else 1
+    node = locate(candidates, args.device)
+    flags = os.O_RDONLY if args.mode in ("listen", "get-input") else os.O_RDWR
+    fd = os.open(node, flags | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        verify(fd)
+        if args.verbose:
+            print(f"{node}: 05ac:110a vendor HID", file=sys.stderr, flush=True)
+        run(fd, args.mode, args.seconds or (5 if args.mode == "listen" else 2), args.verbose)
+    finally:
+        os.close(fd)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError) as exc:
+        sys.exit(f"Error: {exc}")
+    except KeyboardInterrupt:
+        sys.exit(130)
