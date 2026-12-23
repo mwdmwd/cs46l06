@@ -203,8 +203,8 @@ def run(fd: int, mode: str, seconds: float, verbose: bool) -> None:
         return
     if mode == "eq-status":
         data = transact(fd, EQ_STATUS, seconds, verbose)
-        # The three selectors in Apple's request independently set these bytes.
-        # The other 17 bytes have no established meaning.
+        # Apple names the first three EQ slots. The fourth mode at offset 15
+        # has no known signal path. Report the raw values, which can include 2.
         print(f"EQ48Flat={data[0]}, EQ192Flat={data[5]}, EQMicFlat={data[10]}")
         return
     data = transact(fd, QUERY, seconds, verbose)
