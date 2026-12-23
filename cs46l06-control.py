@@ -440,10 +440,22 @@ class CS46:
         frame = struct.pack("<BBH", 1, op, argument).ljust(64, b"\0")
         self.write(BOX, frame)
         reply = self.read(BOX)
-        if len(reply) < 8 or reply[1] != op or word(reply, 4) != 1:
+        if len(reply) < 8:
             raise Error(f"Unexpected response for {op:#04x}: {reply.hex(' ')}")
+        _, opcode, arg, status, size = struct.unpack_from("<BBHhH", reply)
+        hint = " ('CL', likely DFU)" if (opcode, arg) == (0x02, 0x434C) else ""
+        summary = (
+            f"Command 0x{opcode:02X} with argument 0x{arg:04X}{hint} "
+            f"returned status {status} (0x{status & 0xFFFF:04X})."
+        )
+        if opcode != op:
+            raise Error(f"Unexpected response for {op:#04x}: {reply.hex(' ')}. {summary}")
+        if status != 1:
+            raise Error(summary)
+        if self.usb.trace:
+            warn(summary)
         n = {0x09: 4, 0x33: 3}.get(op)
-        if n is not None and (word(reply, 6) != n or len(reply) < 8 + n):
+        if n is not None and (size != n or len(reply) < 8 + n):
             raise Error(f"Invalid response length for {op:#04x}: {reply.hex(' ')}")
         return reply[8:]
 
@@ -622,7 +634,7 @@ def main():
         "-v",
         "--trace",
         action="store_true",
-        help="print class transfers as SETUP and data in wire order",
+        help="print class transfers in wire order and decoded mailbox status on stderr",
     )
     opts = parser.parse_args()
     if opts.action == "tone":

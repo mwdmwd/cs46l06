@@ -3,9 +3,10 @@ import io
 import struct
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from importlib import import_module
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cs46l06
 import hid_descriptor as hid
@@ -206,6 +207,51 @@ class CommandTests(unittest.TestCase):
     def test_eq_status_requires_full_payload(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "Expected 20 payload bytes"):
             self.command("eq-status", bytes.fromhex("02 0d") + self.EQ[2:])
+
+    def test_signed_status_diagnostics(self) -> None:
+        control = import_module("cs46l06-control")
+        for raw, status in ((0xFFFF, -1), (0xFFFE, -2), (0xFFFD, -3), (0x8000, -32768), (0, 0)):
+            with self.subTest(raw=raw):
+                reply = self.FACTORY[:4] + struct.pack("<H", raw) + bytes(58)
+                expected = rf"status {status} \(0x{raw:04X}\)"
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    self.command("query", reply)
+                self.assertEqual(self.sent, [cs46l06.QUERY])
+
+                usb = Mock(trace=False)
+                usb.transfer.side_effect = [control.CHIP, None, reply[:8]]
+                with self.assertRaisesRegex(control.Error, expected):
+                    control.CS46(usb, Mock(ac=0)).command(0x33)
+
+    def test_only_status_is_signed(self) -> None:
+        header = cs46l06.ReplyHeader.unpack(bytes.fromhex("02 19 ff ff fe ff 00 80"))
+        self.assertEqual((header.argument, header.status, header.size), (65535, -2, 32768))
+
+    def test_cl_diagnostic(self) -> None:
+        reply = bytes.fromhex("02 02 4c 43 01 00 00 00") + bytes(56)
+        with (
+            patch.object(cs46l06.select, "select", side_effect=[([42], [], []), ([], [], [])]),
+            patch.object(cs46l06.os, "read", return_value=reply),
+            redirect_stdout(io.StringIO()) as raw,
+            redirect_stderr(io.StringIO()) as diagnostic,
+        ):
+            cs46l06.run(42, "listen", 2, True)
+        self.assertEqual(raw.getvalue(), f"IN [64] {reply.hex(' ')}\n")
+        self.assertIn("0x434C ('CL', likely DFU)", diagnostic.getvalue())
+        self.assertIn("status 1 (0x0001)", diagnostic.getvalue())
+        for prefix in ("02 02 43 4c", "02 09 4c 43"):
+            header = cs46l06.ReplyHeader.unpack(bytes.fromhex(prefix) + reply[4:])
+            self.assertNotIn("'CL'", str(header))
+
+    def test_pending_cl_reply_blocks_write(self) -> None:
+        reply = bytes.fromhex("02 02 4c 43 01 00 00 00") + bytes(56)
+        with (
+            patch.object(cs46l06, "receive", return_value=iter([reply])),
+            patch.object(cs46l06.os, "write") as write,
+            self.assertRaisesRegex(RuntimeError, "Skipping write.*'CL'"),
+        ):
+            cs46l06.transact(42, cs46l06.QUERY, 2, False)
+        write.assert_not_called()
 
     def test_unknown_profile_blocks_settings(self) -> None:
         for mode in ("disable-eq", "eu-on", "eu-off"):

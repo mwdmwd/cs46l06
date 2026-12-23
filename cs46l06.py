@@ -20,6 +20,7 @@ import sys
 import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 import hid_descriptor as hid
 
@@ -48,6 +49,25 @@ HIDIOCGRDESCSIZE = 0x80044801
 HIDIOCGRDESC = 0x90044802
 HIDIOCGINPUT64 = 0xC040480A
 HID_MAX_DESCRIPTOR_SIZE = 4096
+
+
+class ReplyHeader(NamedTuple):
+    report_id: int
+    opcode: int
+    argument: int
+    status: int
+    size: int
+
+    @classmethod
+    def unpack(cls, frame: bytes | bytearray) -> "ReplyHeader":
+        return cls(*struct.unpack_from("<BBHhH", frame))
+
+    def __str__(self) -> str:
+        hint = " ('CL', likely DFU)" if (self.opcode, self.argument) == (0x02, 0x434C) else ""
+        return (
+            f"Command 0x{self.opcode:02X} with argument 0x{self.argument:04X}{hint} "
+            f"returned status {self.status} (0x{self.status & 0xFFFF:04X})."
+        )
 
 
 def matches_descriptor(desc: bytes | bytearray) -> bool:
@@ -140,12 +160,14 @@ def receive(
             continue
         if not frame:
             raise RuntimeError("Disconnected")
-        if verbose:
+        if passive or verbose:
             print(
                 f"{label} [{len(frame)}] {frame.hex(' ')}",
                 file=sys.stdout if passive else sys.stderr,
                 flush=True,
             )
+        if passive and verbose and len(frame) == 64 and frame[0] == 2:
+            print(ReplyHeader.unpack(frame), file=sys.stderr)
         yield frame
 
 
@@ -153,8 +175,10 @@ def transact(fd: int, request: bytes, seconds: float, verbose: bool) -> bytes:
     expected = REPLY_SIZES[request]
     # Numbered HID reports include their ID. Require the exact opcode and
     # argument echo, especially for EU-on, where an old EU-off ACK is invalid.
-    if next(receive(fd, 0.2, "PRE", verbose), None) is not None:
-        raise RuntimeError("Unsolicited report pending. Skipping write.")
+    pending = next(receive(fd, 0.2, "PRE", verbose), None)
+    if pending is not None:
+        detail = f" {ReplyHeader.unpack(pending)}" if len(pending) == 64 and pending[0] == 2 else ""
+        raise RuntimeError(f"Unsolicited report pending. Skipping write.{detail}")
     if verbose:
         print("OUT [64]", request.hex(" "), file=sys.stderr, flush=True)
     count = os.write(fd, request)
@@ -165,20 +189,23 @@ def transact(fd: int, request: bytes, seconds: float, verbose: bool) -> bytes:
         raise RuntimeError(f"No reply to 0x{request[1]:02x} within {seconds} s.")
     if len(frame) != 64:
         raise RuntimeError(f"Expected 64 bytes, received {len(frame)}.")
-    _, opcode, _, status, size = struct.unpack_from("<BBHHH", frame)
+    reply = ReplyHeader.unpack(frame)
     if frame[:4] != b"\x02" + request[1:4]:
-        raise RuntimeError(f"Unexpected reply header {frame[:4].hex(' ')}.")
-    if status != 1:
-        raise RuntimeError(f"Command 0x{opcode:02x} returned status 0x{status:04x}.")
-    if size != expected:
-        raise RuntimeError(f"Expected {expected} payload bytes, received {size}.")
-    return frame[8 : 8 + size]
+        detail = f" {reply}" if reply.report_id == 2 else ""
+        raise RuntimeError(f"Unexpected reply header {frame[:4].hex(' ')}.{detail}")
+    if reply.status != 1:
+        raise RuntimeError(str(reply))
+    if verbose:
+        print(reply, file=sys.stderr)
+    if reply.size != expected:
+        raise RuntimeError(f"Expected {expected} payload bytes, received {reply.size}.")
+    return frame[8 : 8 + reply.size]
 
 
 def run(fd: int, mode: str, seconds: float, verbose: bool) -> None:
     if mode == "listen":
         print(f"Listening for {seconds:g} s. No output reports.", file=sys.stderr, flush=True)
-        for _ in receive(fd, seconds, "IN", True, passive=True):
+        for _ in receive(fd, seconds, "IN", verbose, passive=True):
             pass
         return
     if mode == "get-input":
@@ -190,6 +217,8 @@ def run(fd: int, mode: str, seconds: float, verbose: bool) -> None:
         if not 0 < n <= 64:
             raise RuntimeError(f"Unexpected GET_REPORT length {n}")
         print(f"GET_REPORT [{n}], possibly stale:", buf[:n].hex(" "))
+        if verbose and n == 64 and buf[0] == 2:
+            print("Possibly stale.", ReplyHeader.unpack(buf), file=sys.stderr)
         return
     if mode == "headset-id":
         data = transact(fd, HEADSET_ID, seconds, verbose)
@@ -261,7 +290,7 @@ def main() -> int:
         help="select one of the nodes shown by --list",
     )
     parser.add_argument(
-        "-v", "--verbose", action="store_true", help="show device and full HID reports on stderr"
+        "-v", "--verbose", action="store_true", help="show device, HID reports and reply status"
     )
     parser.add_argument(
         "--seconds",
