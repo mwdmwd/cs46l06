@@ -237,11 +237,77 @@ class CommandTests(unittest.TestCase):
         ):
             cs46l06.run(42, "listen", 2, True)
         self.assertEqual(raw.getvalue(), f"IN [64] {reply.hex(' ')}\n")
-        self.assertIn("0x434C ('CL', likely DFU)", diagnostic.getvalue())
+        self.assertIn("0x434C ('CL', HVCI_APP_DETACH_TO_DFU)", diagnostic.getvalue())
         self.assertIn("status 1 (0x0001)", diagnostic.getvalue())
         for prefix in ("02 02 43 4c", "02 09 4c 43"):
             header = cs46l06.ReplyHeader.unpack(bytes.fromhex(prefix) + reply[4:])
             self.assertNotIn("'CL'", str(header))
+
+    def test_info_read_only_summary(self) -> None:
+        ver = bytes.fromhex("02 00 06 01 01 00 00 00") + bytes(56)
+        info_payload = bytes([0xAA] * 32) + bytes.fromhex("00 05 06 02 de ad be ef")
+        dev_info = bytes.fromhex("02 07 00 00 01 00 28 00") + info_payload + bytes(16)
+        dfu_ids = bytes.fromhex("02 08 00 00 01 00 08 00 ac 05 00 00 1a f0 00 00 50 26") + bytes(46)
+        eq = bytearray(bytes.fromhex("02 0d 00 00 01 00 14 00") + bytes(56))
+        eq[8], eq[13], eq[18], eq[23] = (1, 1, 1, 0)
+        output = self.command("info", ver, dev_info, dfu_ids, self.FACTORY, bytes(eq), self.HEADSET)
+        self.assertEqual(
+            self.sent,
+            [
+                cs46l06.PROTOCOL_VERSION,
+                cs46l06.DEVICE_INFO,
+                cs46l06.DFU_IDS,
+                cs46l06.QUERY,
+                cs46l06.EQ_STATUS,
+                cs46l06.HEADSET_ID,
+            ],
+        )
+        self.assertIn("HVCI version (0x00): 0x0106", output)
+        self.assertIn("Firmware version (0x07[32..35]): 2.6.5.0", output)
+        self.assertIn("DFU IDs (0x08): 05ac:f01a, trailing bcdDevice 26.50", output)
+        self.assertIn("Factory EU mode (0x33): ON (01 00 00)", output)
+        self.assertIn("EQ48Flat=1, EQ192Flat=1, EQMicFlat=1, Slot4=0", output)
+        self.assertNotIn("aa aa", output)
+        self.assertNotIn("deadbeef", output)
+
+    def test_dfu_control_helpers(self) -> None:
+        control = import_module("cs46l06-control")
+        dfu_cfg = control.Config(
+            bytes.fromhex(
+                "09 02 1b 00 01 01 00 80 32 09 04 00 00 00 fe 01 02 00 09 21 0f 64 00 00 10 01 01"
+            )
+        )
+        self.assertEqual(dfu_cfg.dfu, 0)
+
+        usb = Mock()
+        usb.configurations.return_value = {1: dfu_cfg}
+        usb.current.return_value = 1
+        usb.driver.return_value = None
+        usb.transfer.side_effect = [b"\x02", bytes.fromhex("00 fa 00 00 02 00")]
+        with redirect_stdout(io.StringIO()) as out:
+            control.operate_dfu(usb, "dfu-status")
+        self.assertIn("DFU_GETSTATE: dfuIDLE (2)", out.getvalue())
+        self.assertIn("status=OK (0), state=dfuIDLE (2), poll=250 ms", out.getvalue())
+        usb.claim.assert_called_once_with(0, None)
+        usb.release.assert_called_once_with(0)
+
+        usb_exit = Mock()
+        usb_exit.configurations.return_value = {1: dfu_cfg}
+        usb_exit.current.return_value = 1
+        usb_exit.driver.return_value = None
+        usb_exit.transfer.side_effect = [b"\x02", b""]
+        with redirect_stdout(io.StringIO()) as out:
+            control.operate_dfu(usb_exit, "dfu-exit")
+        self.assertEqual(usb_exit.transfer.call_args_list[-1].args, (0x21, 7, 0, 0, 0, b""))
+        self.assertIn("DFU_DETACH_TO_APP acknowledged", out.getvalue())
+
+        usb_err = Mock()
+        usb_err.configurations.return_value = {1: dfu_cfg}
+        usb_err.current.return_value = 1
+        usb_err.driver.return_value = None
+        usb_err.transfer.side_effect = [b"\x0a"]
+        with self.assertRaisesRegex(control.Error, "dfuERROR.*Refusing DFU_DETACH_TO_APP"):
+            control.operate_dfu(usb_err, "dfu-exit")
 
     def test_pending_cl_reply_blocks_write(self) -> None:
         reply = bytes.fromhex("02 02 4c 43 01 00 00 00") + bytes(56)

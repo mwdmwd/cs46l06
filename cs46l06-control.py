@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""CS46L06 EU mode switcher for the Apple USB-C headphone adapter (05ac:110a).
+"""CS46L06 EU mode switcher and DFU recovery helper for the Apple USB-C headphone adapter.
 
 GNU/Linux recovery (stop playback first, leave the USB device connected):
-    sudo python cs46l06-v2.py --detach repair
+    sudo python cs46l06-control.py --detach repair
+    sudo python cs46l06-control.py dfu-status
+    sudo python cs46l06-control.py dfu-exit
 
 Termux (install python, store this file in your private home directory):
-    python cs46l06-v2.py --su list
-    python cs46l06-v2.py --su --detach --trace diag
-    python cs46l06-v2.py --su --detach eu-off
-    python cs46l06-v2.py --su --detach eu-on
-    python cs46l06-v2.py --su --detach restore
+    python cs46l06-control.py --su list
+    python cs46l06-control.py --su --detach --trace diag
+    python cs46l06-control.py --su --detach eu-off
+    python cs46l06-control.py --su --detach eu-on
+    python cs46l06-control.py --su --detach restore
 
 An Android USB permission grant can also supply the device FD:
     termux-usb -l
-    python cs46l06-v2.py --termux /dev/bus/usb/001/002 --detach diag
+    python cs46l06-control.py --termux /dev/bus/usb/001/002 --detach diag
 
-Static reconstruction from AppleUSBAudio 640.12.
+Static reconstruction from AppleUSBAudio 640.12, usbaudiod 750.4 and
+UARPUpdaterServiceDFU 1207.140.2 (macOS 15.6.1).
 """
 
 import argparse
@@ -34,8 +37,42 @@ import sys
 import time
 
 APPLE = (0x05AC, 0x110A)
+APPLE_DFU = (0x05AC, 0xF01A)
+DFU_ACTIONS = {"dfu-status", "dfu-exit"}
+# UAC MEM selectors: 'ID' (chip ID), 'UL' (mailbox lock), 'HC' (HVCI command mailbox).
 ID, STATE, BOX = 0x4944, 0x554C, 0x4843
 CHIP, LOCKED, READY = b"EJVTDMDG", b"HMEMLOCK", b"HMEMUNLK"
+DFU_STATES = {
+    0: "appIDLE",
+    1: "appDETACH",
+    2: "dfuIDLE",
+    3: "dfuDNLOAD-SYNC",
+    4: "dfuDNBUSY",
+    5: "dfuDNLOAD-IDLE",
+    6: "dfuMANIFEST-SYNC",
+    7: "dfuMANIFEST",
+    8: "dfuMANIFEST-WAIT-RESET",
+    9: "dfuUPLOAD-IDLE",
+    10: "dfuERROR",
+}
+DFU_STATUSES = {
+    0: "OK",
+    1: "errTARGET",
+    2: "errFILE",
+    3: "errWRITE",
+    4: "errERASE",
+    5: "errCHECK_ERASED",
+    6: "errPROG",
+    7: "errVERIFY",
+    8: "errADDRESS",
+    9: "errNOTDONE",
+    10: "errFIRMWARE",
+    11: "errVENDOR",
+    12: "errUSBR",
+    13: "errPOR",
+    14: "errUNKNOWN",
+    15: "errSTALLEDPKT",
+}
 AUDIO = "snd-usb-audio"
 USB_PATH = re.compile(r"/dev/bus/usb/[0-9]{3}/[0-9]{3}")
 SWITCH = {"eu-on": 1, "eu-off": 0, "restore": None}
@@ -77,14 +114,17 @@ def word(data, pos=0):
     return struct.unpack_from("<H", data, pos)[0]
 
 
-def describe(data):
+def describe(data, allowed=(APPLE,)):
     if len(data) != 18 or data[:2] != b"\x12\x01":
         raise Error("Invalid USB device descriptor.")
-    if struct.unpack_from("<HH", data, 8) != APPLE:
-        raise Error("Only Apple 05ac:110a is supported. Refusing this device.")
+    ids = struct.unpack_from("<HH", data, 8)
+    if ids not in allowed:
+        expected = " or ".join(f"{v:04x}:{p:04x}" for v, p in allowed)
+        raise Error(f"Only Apple {expected} is supported. Refusing {ids[0]:04x}:{ids[1]:04x}.")
     if not 1 <= data[17] <= 8:
         raise Error("Unexpected configuration count.")
-    return f"05ac:110a bcdDevice={data[13]:02x}.{data[12]:02x} configurations={data[17]}"
+    tag = " (DFU)" if ids == APPLE_DFU else ""
+    return f"{ids[0]:04x}:{ids[1]:04x}{tag} bcdDevice={data[13]:02x}.{data[12]:02x} configurations={data[17]}"
 
 
 def node(path, flags):
@@ -105,7 +145,7 @@ def verify_fd(fd):
         raise Error("Expected a Linux usbfs device FD (major 189).")
 
 
-def discover(list_only):
+def discover(list_only, target_ids=(APPLE,)):
     found, denied = [], 0
     # Reading a usbfs file obtains cached descriptors, without detaching drivers.
     for path in sorted(glob.glob("/dev/bus/usb/[0-9]*/*")):
@@ -122,12 +162,14 @@ def discover(list_only):
             continue
         except (OSError, Error):
             continue
-        if len(desc) == 18 and struct.unpack_from("<HH", desc, 8) == APPLE:
+        if len(desc) == 18 and struct.unpack_from("<HH", desc, 8) in target_ids:
             found.append(path)
-            note(f"{path}  {describe(desc)}")
+            note(f"{path}  {describe(desc, target_ids)}")
     if denied:
         note(f"{denied} USB nodes inaccessible.")
     if not found:
+        if target_ids == (APPLE_DFU,):
+            raise Error("No accessible 05ac:f01a DFU device found.")
         raise Error(
             "No accessible 05ac:110a. Insert the 3.5 mm cable, reconnect USB, "
             "then try --su or termux-usb -l and --termux PATH."
@@ -144,6 +186,7 @@ class Config:
         self.number = raw[5]
         self.classes = {}
         self.streams = set()
+        self.dfu = None
         self.ac = self.protocol = self.category = None
         self.volume_channels = []
         p, control = 0, False
@@ -164,6 +207,8 @@ class Config:
                     self.classes[num] = cls
                     if (cls, sub) == (1, 2):
                         self.streams.add(num)
+                    if (cls, sub, proto) == (0xFE, 1, 2):
+                        self.dfu = num
                 if control:
                     if self.ac is not None:
                         raise Error("Multiple AudioControl interfaces.")
@@ -224,9 +269,9 @@ class USB:
             raise Error(f"Short transfer {header.hex(' ')}: {n}/{length}, got {result.hex()}")
         return result
 
-    def configurations(self):
+    def configurations(self, allowed=(APPLE,)):
         dev = self.transfer(0x80, 6, 0x0100, 0, 18)
-        note(describe(dev))
+        note(describe(dev, allowed))
         result = {}
         for i in range(dev[17]):
             hdr = self.transfer(0x80, 6, 0x0200 + i, 0, 9)
@@ -443,7 +488,7 @@ class CS46:
         if len(reply) < 8:
             raise Error(f"Unexpected response for {op:#04x}: {reply.hex(' ')}")
         _, opcode, arg, status, size = struct.unpack_from("<BBHhH", reply)
-        hint = " ('CL', likely DFU)" if (opcode, arg) == (0x02, 0x434C) else ""
+        hint = " ('CL', HVCI_APP_DETACH_TO_DFU)" if (opcode, arg) == (0x02, 0x434C) else ""
         summary = (
             f"Command 0x{opcode:02X} with argument 0x{arg:04X}{hint} "
             f"returned status {status} (0x{status & 0xFFFF:04X})."
@@ -530,23 +575,75 @@ class CS46:
         note(f"0x17 acknowledged for EU mode {label}. Verify analogue output separately.")
 
 
+def operate_dfu(usb, action):
+    configs = usb.configurations(allowed=(APPLE_DFU,))
+    active = usb.current()
+    if active not in configs:
+        raise Error("No recognized active DFU configuration.")
+    cfg = configs[active]
+    if cfg.dfu is None or len(cfg.classes) != 1:
+        raise Error(f"Configuration {cfg.number} is not a single-interface USB DFU device.")
+    owner = usb.driver(cfg.dfu)
+    if owner is not None:
+        raise Error(f"Refusing to access DFU interface {cfg.dfu} owned by {owner}.")
+    usb.claim(cfg.dfu, None)
+    try:
+        state = usb.transfer(0xA1, 5, 0, cfg.dfu, 1)[0]
+        state_name = DFU_STATES.get(state, f"unknown({state})")
+        if action == "dfu-status":
+            raw = usb.transfer(0xA1, 3, 0, cfg.dfu, 6)
+            status_code = raw[0]
+            poll_ms = raw[1] | (raw[2] << 8) | (raw[3] << 16)
+            st_state = raw[4]
+            status_name = DFU_STATUSES.get(status_code, f"unknown({status_code})")
+            st_name = DFU_STATES.get(st_state, f"unknown({st_state})")
+            note(f"DFU_GETSTATE: {state_name} ({state}).")
+            note(
+                f"DFU_GETSTATUS: status={status_name} ({status_code}), "
+                f"state={st_name} ({st_state}), poll={poll_ms} ms."
+            )
+            return
+        # UARPUpdaterServiceDFU's -[USBDFUUpdater dfuSetState:0] requires dfuIDLE (2)
+        # before issuing DFU_DETACH_TO_APP (bmRequestType=0x21, bRequest=0x07).
+        if state != 2:
+            raise Error(
+                f"DFU state is {state_name} ({state}), expected dfuIDLE (2). "
+                "Refusing DFU_DETACH_TO_APP."
+            )
+        note("Sending DFU_DETACH_TO_APP (0x21 / bRequest 0x07).")
+        usb.transfer(0x21, 7, 0, cfg.dfu, 0, b"")
+        note("DFU_DETACH_TO_APP acknowledged. Adapter should re-enumerate as 05ac:110a.")
+    finally:
+        try:
+            usb.release(cfg.dfu)
+        except OSError:
+            pass
+
+
 def operate(fd, opts):
     usb = USB(fd, opts.trace)
-    configs = usb.configurations()
+    if opts.action in DFU_ACTIONS:
+        operate_dfu(usb, opts.action)
+        return
+    allowed = (APPLE, APPLE_DFU) if opts.action == "list" else (APPLE,)
+    configs = usb.configurations(allowed=allowed)
     active = usb.current()
     for num, cfg in configs.items():
         proto = "none" if cfg.protocol is None else f"0x{cfg.protocol:02x}"
+        dfu = f" DFU={cfg.dfu}" if cfg.dfu is not None else ""
         note(
             f"{'*' if num == active else ' '} cfg={num} AC={cfg.ac} "
-            f"protocol={proto} category={cfg.category}"
+            f"protocol={proto} category={cfg.category}{dfu}"
         )
+    if opts.action == "list":
+        if active in configs:
+            note(f"Current driver bindings: {owners(usb, configs[active])}")
+        return
     if active not in configs:
         raise Error("No recognized active configuration. Reconnect with the cable inserted.")
     original = configs[active]
     original.check_audio()
     note(f"Current driver bindings: {owners(usb, original)}")
-    if opts.action == "list":
-        return
     if opts.config3 and 3 not in configs:
         raise Error("This device has no configuration 3.")
     target = configs[3] if opts.config3 else original
@@ -572,7 +669,9 @@ def launch(opts):
         # termux-callback expands $TERMUX_CALLBACK by shell word splitting.
         # Supply only validated single words, with the numeric fd appended by the API.
         if not all(re.fullmatch(r"[a-zA-Z0-9._/+-]+", arg) for arg in argv):
-            raise Error("For --termux use a simple path with no spaces, such as ~/cs46l06-v2.py.")
+            raise Error(
+                "For --termux use a simple path with no spaces, such as ~/cs46l06-control.py."
+            )
         os.environ.pop("TERMUX_EXPORT_FD", None)
         os.environ.pop("TERMUX_USB_FD", None)
         os.execvp("termux-usb", ["termux-usb", "-r", "-e", " ".join(argv + ["--fd"]), opts.termux])
@@ -610,11 +709,12 @@ def main():
     )
     parser.add_argument(
         "action",
-        choices=["repair", "list", "probe", "diag", *SWITCH, "tone"],
+        choices=["repair", "list", "probe", "diag", *SWITCH, "dfu-status", "dfu-exit", "tone"],
         nargs="?",
         default="list",
         help="repair audio bindings (--detach), list devices, probe ID (no MEM writes), "
         "diag (query mailbox), request EU mode, restore the factory flag, "
+        "inspect or exit 05ac:f01a DFU mode (dfu-status/dfu-exit), "
         "or generate a test WAV in the current directory",
     )
     select = parser.add_mutually_exclusive_group()
@@ -649,8 +749,8 @@ def main():
             parser.error("Use tone alone, without device or root options.")
         tone()
         return
-    if opts.config3 and (not opts.detach or opts.action == "list"):
-        parser.error("--config3 requires --detach and a device action other than list")
+    if opts.config3 and (not opts.detach or opts.action in ("list", *DFU_ACTIONS)):
+        parser.error("--config3 requires --detach and an audio device action")
     if opts.su and (opts.termux or opts.fd is not None):
         parser.error("Use --su or an Android-granted file descriptor, not both.")
     if opts.fd is not None and opts.fd < 0:
@@ -673,7 +773,13 @@ def main():
         verify_fd(opts.fd)
         fd = os.dup(opts.fd)
     else:
-        path = opts.device or discover(opts.action == "list")
+        if opts.action == "list":
+            target_ids = (APPLE, APPLE_DFU)
+        elif opts.action in DFU_ACTIONS:
+            target_ids = (APPLE_DFU,)
+        else:
+            target_ids = (APPLE,)
+        path = opts.device or discover(opts.action == "list", target_ids=target_ids)
         if opts.action == "list" and not opts.device:
             return
         fd = node(path, os.O_RDWR)

@@ -3,8 +3,10 @@
 
 Tested on A2155 (05ac:110a, bcdDevice 26.50) from a cold plug.
 
-The adapter reports its factory default (0x33). The runtime setting (0x17)
-resets on power loss. Lower the playback volume before disabling EU mode.
+The adapter exposes a 64-byte HVCI (HID Vendor Command Interface?) mailbox
+over vendor HID. It reports its factory default (0x33), while the runtime
+setting (0x17) resets on power loss. Lower the playback volume before
+disabling EU mode.
 
 The experimental --disable-eq requests flat EQ. Cycling USB power cleared
 the flags reported by --eq-status on the tested A2155.
@@ -25,6 +27,9 @@ from typing import NamedTuple
 import hid_descriptor as hid
 
 # All requests include output report ID 1.
+PROTOCOL_VERSION = bytes.fromhex("01 00") + bytes(62)
+DEVICE_INFO = bytes.fromhex("01 07") + bytes(62)
+DFU_IDS = bytes.fromhex("01 08") + bytes(62)
 HEADSET_ID = bytes.fromhex("01 09") + bytes(62)
 # AppleUSBAudio's DisableL06EQ sends an eight-byte payload at offset 8.
 DISABLE_EQ = bytes.fromhex("01 0c 00 00 00 00 08 00  00 01 00 01 00 01 00 00") + bytes(48)
@@ -35,6 +40,9 @@ GAIN = {
     "eu-on": bytes.fromhex("01 17 01 00") + bytes(60),
 }
 REPLY_SIZES = {
+    PROTOCOL_VERSION: 0,
+    DEVICE_INFO: 40,
+    DFU_IDS: 8,
     HEADSET_ID: 4,
     DISABLE_EQ: 4,
     EQ_STATUS: 20,
@@ -63,7 +71,11 @@ class ReplyHeader(NamedTuple):
         return cls(*struct.unpack_from("<BBHhH", frame))
 
     def __str__(self) -> str:
-        hint = " ('CL', likely DFU)" if (self.opcode, self.argument) == (0x02, 0x434C) else ""
+        hint = (
+            " ('CL', HVCI_APP_DETACH_TO_DFU)"
+            if (self.opcode, self.argument) == (0x02, 0x434C)
+            else ""
+        )
         return (
             f"Command 0x{self.opcode:02X} with argument 0x{self.argument:04X}{hint} "
             f"returned status {self.status} (0x{self.status & 0xFFFF:04X})."
@@ -171,10 +183,11 @@ def receive(
         yield frame
 
 
-def transact(fd: int, request: bytes, seconds: float, verbose: bool) -> bytes:
+def _exchange(fd: int, request: bytes, seconds: float, verbose: bool) -> tuple[ReplyHeader, bytes]:
     expected = REPLY_SIZES[request]
     # Numbered HID reports include their ID. Require the exact opcode and
     # argument echo, especially for EU-on, where an old EU-off ACK is invalid.
+    # Opcode 0x00 replaces the echoed argument with the protocol version.
     pending = next(receive(fd, 0.2, "PRE", verbose), None)
     if pending is not None:
         detail = f" {ReplyHeader.unpack(pending)}" if len(pending) == 64 and pending[0] == 2 else ""
@@ -190,7 +203,10 @@ def transact(fd: int, request: bytes, seconds: float, verbose: bool) -> bytes:
     if len(frame) != 64:
         raise RuntimeError(f"Expected 64 bytes, received {len(frame)}.")
     reply = ReplyHeader.unpack(frame)
-    if frame[:4] != b"\x02" + request[1:4]:
+    header_match = (
+        frame[:2] == b"\x02\x00" if request[1] == 0x00 else frame[:4] == b"\x02" + request[1:4]
+    )
+    if not header_match:
         detail = f" {reply}" if reply.report_id == 2 else ""
         raise RuntimeError(f"Unexpected reply header {frame[:4].hex(' ')}.{detail}")
     if reply.status != 1:
@@ -199,7 +215,21 @@ def transact(fd: int, request: bytes, seconds: float, verbose: bool) -> bytes:
         print(reply, file=sys.stderr)
     if reply.size != expected:
         raise RuntimeError(f"Expected {expected} payload bytes, received {reply.size}.")
+    return reply, frame
+
+
+def transact(fd: int, request: bytes, seconds: float, verbose: bool) -> bytes:
+    reply, frame = _exchange(fd, request, seconds, verbose)
     return frame[8 : 8 + reply.size]
+
+
+def format_headset_id(data: bytes) -> str:
+    headset = int.from_bytes(data, "little")
+    # A headset with a detected microphone can still report zero.
+    if headset & 0xFFFF:
+        tones = [(headset >> shift) & 7 for shift in (0, 3, 6, 9)]
+        return f"iPHS ID 0x{headset:08x}, tones {tones}, bit 12 {(headset >> 12) & 1}."
+    return f"iPHS ID 0x{headset:08x}, no headset ID in the low word."
 
 
 def run(fd: int, mode: str, seconds: float, verbose: bool) -> None:
@@ -220,15 +250,33 @@ def run(fd: int, mode: str, seconds: float, verbose: bool) -> None:
         if verbose and n == 64 and buf[0] == 2:
             print("Possibly stale.", ReplyHeader.unpack(buf), file=sys.stderr)
         return
+    if mode == "info":
+        ver_reply, _ = _exchange(fd, PROTOCOL_VERSION, seconds, verbose)
+        dev_info = transact(fd, DEVICE_INFO, seconds, verbose)
+        _, dfu_frame = _exchange(fd, DFU_IDS, seconds, verbose)
+        factory = transact(fd, QUERY, seconds, verbose)
+        eq = transact(fd, EQ_STATUS, seconds, verbose)
+        headset = transact(fd, HEADSET_ID, seconds, verbose)
+        # Offsets 32-35 hold build, release, minor, major (reversed bcdDevice nibbles).
+        fw = ".".join(str(b) for b in reversed(dev_info[32:36]))
+        dfu_vid, dfu_pid = struct.unpack_from("<II", dfu_frame, 8)
+        tail_bcd = struct.unpack_from("<H", dfu_frame, 16)[0]
+        bcd_note = (
+            f", trailing bcdDevice {tail_bcd >> 8:02x}.{tail_bcd & 0xFF:02x}" if tail_bcd else ""
+        )
+        state = "ON" if factory[0] & 1 else "OFF"
+        print(f"HVCI version (0x00): 0x{ver_reply.argument:04x}")
+        print(f"Firmware version (0x07[32..35]): {fw}")
+        print(f"DFU IDs (0x08): {dfu_vid:04x}:{dfu_pid:04x}{bcd_note}")
+        print(f"Factory EU mode (0x33): {state} ({factory.hex(' ')})")
+        print(
+            f"EQ status (0x0D): EQ48Flat={eq[0]}, EQ192Flat={eq[5]}, EQMicFlat={eq[10]}, Slot4={eq[15]}"
+        )
+        print(format_headset_id(headset))
+        return
     if mode == "headset-id":
         data = transact(fd, HEADSET_ID, seconds, verbose)
-        headset = int.from_bytes(data, "little")
-        # A headset with a detected microphone can still report zero.
-        if headset & 0xFFFF:
-            tones = [(headset >> shift) & 7 for shift in (0, 3, 6, 9)]
-            print(f"iPHS ID 0x{headset:08x}, tones {tones}, bit 12 {(headset >> 12) & 1}.")
-        else:
-            print(f"iPHS ID 0x{headset:08x}, no headset ID in the low word.")
+        print(format_headset_id(data))
         return
     if mode == "eq-status":
         data = transact(fd, EQ_STATUS, seconds, verbose)
@@ -271,6 +319,7 @@ def main() -> int:
     parser.set_defaults(mode="listen")
     for name, help_text in [
         ("list", "list matching vendor HID nodes"),
+        ("info", "read HVCI version, firmware, DFU IDs, EU, EQ and headset status"),
         ("query", "show factory EU mode (independent of current gain)"),
         ("headset-id", "read the iPHS headset ID (zero is possible with a headset attached)"),
         ("eq-status", "read the three flat EQ flags (experimental)"),

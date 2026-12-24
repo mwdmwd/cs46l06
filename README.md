@@ -2,10 +2,14 @@
 
 `cs46l06.py` controls the Apple USB-C headphone adapter via Linux hidraw.
 Tested on the A2155 (`05ac:110a`, bcdDevice `26.50`).
-Use `--list` to find the vendor interface and `-v` to show full reports and decoded reply headers.
+Use `--list` to find the vendor interface, `--info` for a read-only status summary, and `-v` to show full reports and decoded reply headers.
+`cs46l06-control.py` speaks the same mailbox over Linux `usbfs` / UAC `AudioControl` MEM transfers and adds `dfu-status` / `dfu-exit` helpers for `05ac:f01a`.
 Lower playback volume before switching to full gain.
 
-## HID commands
+## HVCI commands
+
+Apple's newer macOS userspace USB audio daemon (`usbaudiod 750.4`, `AUASDCore/CS46L06Interface.swift`, macOS 15.6.1 `24G90`) and DFU updater (`UARPUpdaterServiceDFU 1207.140.2`, `AppleAccessoryManager`) identify this 64-byte mailbox protocol as **HVCI** (`C46L06HVCICommandResponse`, `HVCI_APP_DETACH_TO_DFU`), presumably standing for **HID Vendor Command Interface**.
+The same frames can be sent either over vendor HID (Usage Page `0xFF00`, Usage `1`) or over UAC2/3 `AudioControl` MEM requests (`0x4944` `'ID'` → `EJVTDMDG`, `0x554C` `'UL'` → `HMEMLOCK`/`HMEMUNLK`, `0x4843` `'HC'`).
 
 Each 64-byte report contains a report ID (`01` out, `02` in), a one-byte opcode and three little-endian 16-bit fields for argument, status and payload length.
 Payloads start at byte 8.
@@ -25,17 +29,19 @@ The error meanings are inferred from the A2155's replies.
 
 Of all 256 opcodes, 20 returned success with the requests below.
 A dash denotes a zero argument and no payload.
-The Apple commands and EQ names come from [AppleUSBAudio 640.12](https://github.com/dortania/PatcherSupportPkg/blob/9c788bb8b46702bec3ac0f5d9078dfabf0364c04/Universal-Binaries/14.5/System/Library/Extensions/AppleUSBAudio.kext/Contents/MacOS/AppleUSBAudio).
+The Apple commands and EQ names come from [AppleUSBAudio 640.12](https://github.com/dortania/PatcherSupportPkg/blob/9c788bb8b46702bec3ac0f5d9078dfabf0364c04/Universal-Binaries/14.5/System/Library/Extensions/AppleUSBAudio.kext/Contents/MacOS/AppleUSBAudio), `usbaudiod 750.4`, and `UARPUpdaterServiceDFU 1207.140.2` (macOS 15.6.1 `24G90`).
+Across all shipping macOS host binaries inspected (`AppleUSBAudio`, `usbaudiod`, `UARPUpdaterServiceDFU`, `accessoryupdaterd`, and the remaining `MobileAccessoryUpdater` XPC services), only five HVCI opcodes are used: `0x02`, `0x09`, `0x0C`, `0x17`, and `0x33`.
+On non-iPhone hosts, `usbaudiod` explicitly disables EU mode (`"Turning L06 EU mode off because this is not an iPhone"`) while leaving it enabled on iPhone.
 
 | Opcode | Function | Request | Observed reply | Evidence |
 |---|---|---|---|---|
-| `0x00` | Protocol version? | - | Argument becomes `0x0106`, no payload | Guess |
+| `0x00` | HVCI protocol version? (`--info`) | - | Argument becomes `0x0106`, no payload | Guess |
 | `0x01` | Unknown | - | 4 bytes, `01 00 00 00` | Bench |
-| `0x02` | Enters firmware update mode (DFU) | Argument `0x434C` (`'CL'`), no payload | Empty acknowledgment, then USB disconnect and re-enumeration as `05ac:f01a` | Observed |
+| `0x02` | `HVCI_APP_DETACH_TO_DFU` | Argument `0x434C` (`'CL'`), no payload | Empty acknowledgment, then USB disconnect and re-enumeration as `05ac:f01a` | Apple + bench |
 | `0x03`-`0x05` | Unknown | - | One 32-bit little-endian value each, respectively `0x62`, `0x00`, `0x02` | Bench |
 | `0x06` | P-256 point | Argument 0, 1 or 2 | 0 gives the length (`41 00 00 00` = 65 bytes). 1 and 2 give 56 and 9 bytes, respectively. | Bench |
-| `0x07` | Device information? | - | 40 bytes. Offsets 32-35 contain `00 05 06 02`, matching the reversed revision digits. | Guess |
-| `0x08` | DFU identifiers | - | Two little-endian 32-bit values matching the DFU VID and PID (`0x05AC`, `0xF01A`). The next two bytes beyond the declared 8 are `50 26` (bcdDevice). | Bench |
+| `0x07` | Device information (`--info`) | - | 40 bytes (static across USB power cycles). Offsets 32-35 contain `00 05 06 02`, matching `bcdDevice` `26.50` unpacked as `2.6.5.0` (reversed). | Apple + bench |
+| `0x08` | DFU identifiers (`--info`) | - | Two little-endian 32-bit values matching the DFU VID and PID (`0x05AC`, `0xF01A`). The next two bytes beyond the declared 8 are `50 26` (bcdDevice). | Bench |
 | `0x09` | `--headset-id` | - | 32-bit little-endian iPHS ID. Can be zero with a headset attached if it is not an Apple headset. | Apple + bench |
 | `0x0A` | Prepare EQ mode 2 | One byte, `01`, `04` or `08` | Empty acknowledgment | Bench |
 | `0x0B` | EQ selector? | One byte, `01`, `02`, `04` or `08` | Empty acknowledgment | Guess |
@@ -50,20 +56,32 @@ The Apple commands and EQ names come from [AppleUSBAudio 640.12](https://github.
 
 Replies to `0x00`, `0x01`, `0x03`-`0x08`, `0x1B`, and `0x2D` were identical at idle and during playback in both EU modes.
 
-**DFU interrupts playback.**
-The argument `0x434C` spells `'CL'` in ASCII when read high byte first.
-It may stand for Cirrus Logic.
-The little-endian bytes on the wire are `4C 43`.
-After `0x02` succeeded at `0x434C`, eight more requests through `0x4354` returned `-3` before the adapter disconnected in the same second.
-About three seconds later the same serial appeared as `05ac:f01a` with a single DFU interface and no audio or HID.
-A USB bus reset left the adapter in DFU.
-Unplugging and reconnecting USB-C restored audio and HID as `05ac:110a`.
+**DFU and OTP updates (`UARPUpdaterServiceDFU`).**
+In macOS 15.6.1 (`24G90`), `UARPUpdaterServiceDFU` (`1207.140.2`) handles firmware updates for `A2049` / `A2049-DFU` (USB-C to 3.5 mm adapter) and `A3046` / `A3046-DFU` (USB-C EarPods), plus `-SIM`/`-DFUSIM` simulator variants.
+Its `-[USBDFUUpdater hvciAppDetachToDfuCmd]` method logs `HVCI_APP_DETACH_TO_DFU`, matches the vendor HID (`DeviceUsagePage = 0xFF00`, `DeviceUsage = 1`), and sends the four bytes `01 02 4C 43` via `IOHIDDeviceSetReport(kIOHIDReportTypeFeature, reportID=1, length=4)`.
+The argument `0x434C` spells `'CL'` in ASCII when read high byte first (wire bytes `4C 43`), which presumably stands for Cirrus Logic.
 
-The DFU descriptor advertises upload support (`bmAttributes = 0x0F`) and a 4096-byte transfer size.
-Both a direct [DFU_UPLOAD](https://www.usb.org/sites/default/files/DFU_1.1.pdf#page=25) of block 0 and `dfu-util -U` returned zero bytes.
-A 64-byte request stalled with `errSTALLEDPKT`.
-`DFU_CLRSTATUS` restored `dfuIDLE`.
-These reads yielded no firmware image.
+About three seconds later the adapter appears as `05ac:f01a` with a single DFU interface (`FE:01:02`) and no audio or HID.
+The DFU descriptor advertises `bmAttributes = 0x0F` (`canDnload | canUpload | manifestationTolerant | willDetach`), `wDetachTimeOut = 100 ms`, `wTransferSize = 4096`, and `bcdDFUVersion = 0x0101`.
+A USB bus reset leaves the adapter in DFU; unplugging and reconnecting USB-C restores audio and HID as `05ac:110a`.
+
+`UARPUpdaterServiceDFU` unpacks `bcdDevice` nibble-by-nibble into a four-part `UARPVersion` (`0x2650` → `2.6.5.0`), matching the reversed version bytes at `0x07[32..35]`.
+It also defines three vendor/class extensions beyond standard USB DFU requests (`0x00`-`0x06`):
+
+| `bmRequestType` | `bRequest` | Updater method | Notes |
+|---|---|---|---|
+| `0x21` | `0x07` | `dfuDetachToAppCmd` | `DFU_DETACH_TO_APP` from `dfuIDLE (2)` to reboot back to app mode (`05ac:110a`) without power-cycling USB-C (`cs46l06-control.py dfu-exit`). |
+| `0x21` | `0x0A` | `dfuSetVersionCmdMajor:minor:release:build:` | Packed 4-nibble version in `wValue`; unused in production code (simulator helper). |
+| `0xA1` | `0x0B` | `dfuGetVersionCmdMajor:minor:release:build:` | Reads 4 version bytes; gated on `simulator == 1`. |
+
+**Do not send experimental `DFU_DNLOAD` payloads!**
+The updater classes (`DfuOtp*`, `USBAudioAsset`, `-[UARPUSBDFUAccessory sendBurnCommand:length:]`) show that CS46L06 updates are **incremental OTP burns**: each UARP payload is split into `[4B header, 4B word_count N, N*4 bytes]` blocks logged as `"Sending BASH command data"`, burned one block at a time via `DFU_DNLOAD` (`0x21/0x01`), a zero-length `DFU_DNLOAD`, and `DFU_GETSTATUS` polling through `dfuMANIFEST (7)` back to `dfuIDLE (2)`.
+Payload selection picks the smallest version strictly greater than `activeFW`.
+No public MobileAsset catalog is currently published on `mesu.apple.com` for `com.apple.MobileAsset.UARP.A2049`, `A2155`, or `A3046` (HTTP 403, whereas other known UARP accessories such as `A2968` return 200).
+
+Both a direct [DFU_UPLOAD](https://www.usb.org/sites/default/files/DFU_1.1.pdf#page=25) of block 0 (`wLength = 4096`) and `dfu-util -U` returned zero bytes (`OK`, `dfuIDLE`).
+A 64-byte request stalled with `errSTALLEDPKT`, and `DFU_CLRSTATUS` restored `dfuIDLE`.
+This shows the bootloader validates `wLength` against `wTransferSize` (4096) before returning an empty transfer, yielding no firmware image.
 
 **`0x06` pages.**
 Concatenating page 1 then page 2 produces a valid [uncompressed point](https://www.rfc-editor.org/rfc/rfc5480.html#section-2.2) starting with `04`.
