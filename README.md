@@ -157,15 +157,19 @@ Negative values are statuses with no data.
 - `0x19` and `0x2A` returned `-2` on the same selectors that succeeded for `0x18` and `0x1A`, respectively.
   The pattern held for 31 different payloads per selector.
   Neither success payload changed with playback, EU mode, hardware mute or flat EQ flags.
-- With no payload, `0x09` and `0x0D` echoed arguments 0-255 and 57 additional 16-bit values with identical data.
-  The same sweep found no additional selectors on `0x02`, `0x0A`, `0x0B`, `0x18`-`0x1B`, `0x26` or `0x2A`.
 - With argument 0, we tried every one-byte payload on `0x02`, `0x0A`, `0x0B` and `0x26`.
   Only `0x0A` and `0x0B` succeeded, for the values listed above.
   Both accepted `01 00` and rejected `00 01` and `01 01`.
 - `0x02` and `0x26` returned `-3` for all 31 payloads tried with each of 15 arguments.
   These included channel numbers, common sample rates, and EQ data.
-- The high byte matters.
-  `0x18` returned `-3` for `0x0101`-`0x0103` and `0x1A` returned it for `0x0102`, even though the low bytes alone worked.
+- **Full 16-bit empty-payload sweep (all `28 * 65,536` = 1,835,008 requests):**
+  Across all 28 recognized opcodes and every 16-bit argument (`0x0000`-`0xFFFF`), only `0x02 / 0x434C` differed from the small-argument baseline, ruling out other empty-payload 16-bit magic tokens or hidden selectors.
+  The completed pass also clarifies firmware validation order and opcode structure:
+  - `0x01`, `0x03`-`0x05`, `0x07`-`0x09`, and `0x0D` return unchanged data across all 65,536 arguments while echoing the argument; `0x00` always replies with `0x0106`.
+  - `0x19` (`1..3`), `0x2A` (`2`), `0x2C` (`0`), `0x32` (`0`), and `0x31` (`0`) return `-3` for every other argument and `-2` *only* on those exact selectors (matching read counterparts `0x18`, `0x1A`, `0x2D`, and `0x33`, plus `0x31`), indicating argument validation runs before the lock/mode checks.
+  - `0x16` and `0x30` return `-2` across all 65,536 arguments (i.e. fails before argument checks, or argument-ignoring).
+  - `0x26` is the only opcode in `0x16`-`0x33` that returned `-3` rather than `-2` across all 65,536 empty-payload arguments, suggesting it is reachable in normal runtime and expects a non-empty structured payload.
+  - `0x0C` returned `1` (`01 01 01 01`) across all 65,536 empty-payload arguments because the zero-padded 64-byte frame places `00 00` ("preserve mode") in all four slots without enforcing `length == 8`.
 
 The remaining 228 opcodes returned `-1` with argument 0 and no payload.
 They span `0x0E`-`0x15`, `0x1C`-`0x25`, `0x27`-`0x29`, `0x2B`, `0x2E`-`0x2F` and `0x34`-`0xFF`.
