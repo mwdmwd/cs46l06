@@ -2,11 +2,15 @@
 
 `cs46l06.py` controls the Apple USB-C headphone adapter via Linux hidraw.
 Tested on the A2155 (`05ac:110a`, bcdDevice `26.50`).
-Use `--list` to find the vendor interface, `--info` for a read-only status summary, `--eq-peq` / `--eq-file` / `--eq-preset` to program the onboard 7-band DSP EQ, and `-v` to show full reports and decoded reply headers.
+Running `./cs46l06.py` interactively on a TTY (or with `--tui`) launches a Textual TUI (`cs46l06_tui.py`, optional dependency listed in `requirements.txt`) with an interactive Unicode Braille frequency-response plot (drag numbered band handles directly on the curve, double/middle/Ctrl-click to spawn bands, right-click to toggle, scroll wheel for Q), 7-band (or 3-band on `slot4`) parametric EQ editor, EqualizerAPO load/save, built-in ROM presets `0..4`, and EU volume limit (`0x17`) switching.
+All non-interactive CLI flags stay pure Python standard library: use `--list` to find the vendor interface, `--info` for a read-only status summary, `--eq-peq` / `--eq-file` / `--eq-preset` to program the onboard 7-band DSP EQ, `--listen` to passively monitor input reports, and `-v` to show full reports and decoded reply headers.
 `cs46l06-control.py` speaks the same mailbox over Linux `usbfs` / UAC `AudioControl` MEM transfers and adds `dfu-status` / `dfu-exit` helpers for `05ac:f01a`.
 Lower playback volume before switching to full gain.
 
 ```sh
+# Launch the interactive Textual EQ & EU-mode TUI (default on a TTY)
+./cs46l06.py
+
 # Load an inline 3-band hardware PEQ (mode 4, volatile until USB unplug)
 ./cs46l06.py --eq-preamp -4.0 --eq-peq ls:105:+3.5:0.71 pk:3000:-4.0:2.0 hs:10000:-2.0:0.71
 

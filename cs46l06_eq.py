@@ -168,20 +168,55 @@ def encode_bank(
     while len(encoded) < stages:
         encoded.append([1.0, 0.0, 0.0, 0.0, 0.0])
 
-    # Fold preamp across floating-point stages (single stage when <= 0 dB or within
-    # Q2.30 headroom, otherwise split evenly across available non-raw stages).
-    if preamp_db != 0.0:
-        gain = 10.0 ** (preamp_db / 20.0)
-        float_indices = [i for i, st in enumerate(encoded) if isinstance(st[0], float)]
-        if not float_indices:
-            raise ValueError("Cannot apply --eq-preamp when every stage is raw q30")
-        per_stage = gain ** (1.0 / len(float_indices)) if gain > 1.0 else gain
-        targets = float_indices if gain > 1.0 else [float_indices[0]]
-        for idx in targets:
-            st = encoded[idx]
-            st[0] *= per_stage  # b0
-            st[1] *= per_stage  # b1
-            st[4] *= per_stage  # b2
+    # Fold preamp and any per-stage Q2.30 numerator overflow across floating-point stages.
+    float_indices = [i for i, st in enumerate(encoded) if isinstance(st[0], float)]
+    if preamp_db != 0.0 and not float_indices:
+        raise ValueError("Cannot apply --eq-preamp when every stage is raw q30")
+    remaining = 10.0 ** (preamp_db / 20.0) if preamp_db != 0.0 else 1.0
+    limit = 1.99
+    for idx in float_indices:
+        st = encoded[idx]
+        peak_b = max(abs(st[0]), abs(st[1]), abs(st[4]))
+        if peak_b > limit:
+            scale = limit / peak_b
+            st[0] *= scale  # b0
+            st[1] *= scale  # b1
+            st[4] *= scale  # b2
+            remaining /= scale
+
+    if remaining != 1.0 and float_indices:
+        if remaining < 1.0:
+            st = encoded[float_indices[0]]
+            st[0] *= remaining
+            st[1] *= remaining
+            st[4] *= remaining
+        else:
+            rem = remaining
+            for _ in range(len(float_indices)):
+                if rem <= 1.0 + 1e-12:
+                    break
+                elig = [
+                    idx
+                    for idx in float_indices
+                    if max(abs(encoded[idx][0]), abs(encoded[idx][1]), abs(encoded[idx][4]))
+                    < limit - 1e-9
+                ]
+                if not elig:
+                    break
+                share = rem ** (1.0 / len(elig))
+                for idx in elig:
+                    st = encoded[idx]
+                    peak_b = max(abs(st[0]), abs(st[1]), abs(st[4]), 1e-12)
+                    step = min(share, limit / peak_b)
+                    st[0] *= step
+                    st[1] *= step
+                    st[4] *= step
+                    rem /= step
+            if rem > 1.0 + 1e-6:
+                st = encoded[float_indices[0]]
+                st[0] *= rem
+                st[1] *= rem
+                st[4] *= rem
 
     words: list[int] = []
     for st in encoded:
@@ -192,23 +227,77 @@ def encode_bank(
     return words
 
 
-def max_gain_db(words: Sequence[int], fs: float = DEFAULT_DSP_RATE) -> float:
-    """Estimate peak passband gain (20 Hz to 20 kHz) of a Q2.30 biquad bank."""
-    stages = len(words) // 5
-    peak = -math.inf
-    # 120 log-spaced points from 20 Hz to min(20 kHz, 0.49*fs)
+def _log_freq_grid(count: int = 120, fs: float = DEFAULT_DSP_RATE) -> list[float]:
     hi = min(20000.0, 0.49 * fs)
-    for k in range(120):
-        f = 20.0 * ((hi / 20.0) ** (k / 119.0))
+    if count <= 1:
+        return [20.0]
+    return [20.0 * ((hi / 20.0) ** (k / (count - 1))) for k in range(count)]
+
+
+def frequency_response_db(
+    words: Sequence[int],
+    freqs_hz: Sequence[float],
+    fs: float = DEFAULT_DSP_RATE,
+) -> list[float]:
+    """Compute magnitude response in dB at `freqs_hz` for a Q2.30 biquad bank."""
+    stages = len(words) // 5
+    coeffs = [tuple(words[5 * s + j] / Q30 for j in range(5)) for s in range(stages)]
+    out: list[float] = []
+    for f in freqs_hz:
         zi = cmath.exp(-1j * math.tau * f / fs)
         zi2 = zi * zi
         resp = 1.0 + 0.0j
-        for s in range(stages):
-            w0, w1, w2, w3, w4 = (words[5 * s + j] / Q30 for j in range(5))
+        for w0, w1, w2, w3, w4 in coeffs:
             resp *= (w0 + w1 * zi + w4 * zi2) / (1.0 - w2 * zi - w3 * zi2)
-        db = 20.0 * math.log10(max(1e-12, abs(resp)))
-        peak = max(peak, db)
-    return peak
+        out.append(20.0 * math.log10(max(1e-12, abs(resp))))
+    return out
+
+
+def float_frequency_response_db(
+    specs: Sequence[FilterSpec],
+    freqs_hz: Sequence[float],
+    *,
+    preamp_db: float = 0.0,
+    fs: float = DEFAULT_DSP_RATE,
+) -> list[float]:
+    """Compute unquantized cascade magnitude response in dB (never overflows Q2.30)."""
+    stages: list[tuple[float, float, float, float, float]] = []
+    for spec in specs:
+        if spec.kind == "q30":
+            assert spec.raw_words is not None
+            w0, w1, w2, w3, w4 = (w / Q30 for w in spec.raw_words)
+            stages.append((w0, w1, w2, w3, w4))
+        else:
+            b0, b1, b2, a1, a2 = biquad_coeffs(spec, fs)
+            stages.append((b0, b1, -a1, -a2, b2))
+    out: list[float] = []
+    for f in freqs_hz:
+        zi = cmath.exp(-1j * math.tau * f / fs)
+        zi2 = zi * zi
+        resp = 1.0 + 0.0j
+        for w0, w1, w2, w3, w4 in stages:
+            resp *= (w0 + w1 * zi + w4 * zi2) / (1.0 - w2 * zi - w3 * zi2)
+        out.append(preamp_db + 20.0 * math.log10(max(1e-12, abs(resp))))
+    return out
+
+
+def max_gain_db(words: Sequence[int], fs: float = DEFAULT_DSP_RATE) -> float:
+    """Estimate peak passband gain (20 Hz to 20 kHz) of a Q2.30 biquad bank."""
+    return max(frequency_response_db(words, _log_freq_grid(120, fs), fs))
+
+
+def recommended_preamp_db(
+    specs: Sequence[FilterSpec],
+    *,
+    fs: float = DEFAULT_DSP_RATE,
+) -> float:
+    """Return a <= 0 dB preamp (0.1 dB steps) preventing >0 dBFS passband peaks."""
+    if not specs:
+        return 0.0
+    peak = max(float_frequency_response_db(specs, _log_freq_grid(240, fs), fs=fs))
+    if peak <= 0.0:
+        return 0.0
+    return -math.ceil(peak * 10.0) / 10.0
 
 
 def _parse_int32(token: str) -> int:
@@ -254,10 +343,23 @@ def parse_filter_spec(text: str) -> FilterSpec:
     return FilterSpec(kind, freq_hz=freq, q=q)
 
 
-def parse_apo_text(text: str) -> tuple[float, list[FilterSpec]]:
-    """Parse an EqualizerAPO / AutoEq text configuration into (preamp_db, filters)."""
+_APO_EXPORT_KINDS = {
+    "pk": "PK",
+    "ls": "LSC",
+    "hs": "HSC",
+    "lp": "LPQ",
+    "hp": "HPQ",
+    "no": "NO",
+    "ap": "AP",
+}
+
+
+def parse_apo_entries(
+    text: str, *, include_off: bool = True
+) -> tuple[float, list[tuple[bool, FilterSpec]]]:
+    """Parse an EqualizerAPO / AutoEq file into (preamp_db, [(enabled, FilterSpec), ...])."""
     preamp_db = 0.0
-    filters: list[FilterSpec] = []
+    entries: list[tuple[bool, FilterSpec]] = []
     for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
         if not line:
@@ -270,20 +372,55 @@ def parse_apo_text(text: str) -> tuple[float, list[FilterSpec]]:
         if not m_flt:
             raise ValueError(f"Line {lineno}: unrecognized EqualizerAPO directive {line!r}")
         state, raw_kind, rest = m_flt.groups()
-        if state.upper() == "OFF" or raw_kind.lower() == "none":
+        enabled = state.upper() == "ON"
+        if raw_kind.lower() == "none" or (not enabled and not include_off):
             continue
         kind = _FILTER_ALIASES.get(raw_kind.lower())
         if kind is None:
+            if not enabled:
+                continue
             raise ValueError(f"Line {lineno}: unsupported filter type {raw_kind!r}")
         params = {k.lower(): float(v) for k, v in _APO_PARAM_RE.findall(rest)}
         if "fc" not in params:
+            if not enabled:
+                continue
             raise ValueError(f"Line {lineno}: missing Fc frequency in {line!r}")
         gain = params.get("gain", 0.0)
         if kind in ("pk", "ls", "hs") and "gain" not in params:
+            if not enabled:
+                continue
             raise ValueError(f"Line {lineno}: missing Gain in {line!r}")
         q = params.get("q", BUTTERWORTH_Q)
-        filters.append(FilterSpec(kind, freq_hz=params["fc"], gain_db=gain, q=q))
-    return preamp_db, filters
+        entries.append((enabled, FilterSpec(kind, freq_hz=params["fc"], gain_db=gain, q=q)))
+    return preamp_db, entries
+
+
+def parse_apo_text(text: str) -> tuple[float, list[FilterSpec]]:
+    """Parse an EqualizerAPO / AutoEq text configuration into (preamp_db, active_filters)."""
+    preamp_db, entries = parse_apo_entries(text, include_off=False)
+    return preamp_db, [spec for enabled, spec in entries if enabled]
+
+
+def format_apo_text(
+    preamp_db: float,
+    entries: Sequence[tuple[bool, FilterSpec]],
+) -> str:
+    """Format preamp and (enabled, FilterSpec) bands as an EqualizerAPO text preset."""
+    lines = [f"Preamp: {preamp_db:.2f} dB"]
+    for idx, (enabled, spec) in enumerate(entries, 1):
+        state = "ON" if enabled else "OFF"
+        if spec.kind == "q30":
+            lines.append(f"# Filter {idx} ({state}): {spec.describe()}")
+            continue
+        apo_kind = _APO_EXPORT_KINDS[spec.kind]
+        if spec.kind in ("pk", "ls", "hs"):
+            lines.append(
+                f"Filter {idx}: {state} {apo_kind} Fc {spec.freq_hz:g} Hz "
+                f"Gain {spec.gain_db:+.2f} dB Q {spec.q:.3f}"
+            )
+        else:
+            lines.append(f"Filter {idx}: {state} {apo_kind} Fc {spec.freq_hz:g} Hz Q {spec.q:.3f}")
+    return "\n".join(lines) + "\n"
 
 
 def build_preset_frame(slot: str, preset_id: int) -> bytes:

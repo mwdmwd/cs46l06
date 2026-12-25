@@ -194,12 +194,13 @@ def _exchange(
     verbose: bool,
     *,
     expected_size: int | None = None,
+    pre_wait: float = 0.2,
 ) -> tuple[ReplyHeader, bytes]:
     expected = REPLY_SIZES[request] if expected_size is None else expected_size
     # Numbered HID reports include their ID. Require the exact opcode and
     # argument echo, especially for EU-on, where an old EU-off ACK is invalid.
     # Opcode 0x00 replaces the echoed argument with the protocol version.
-    pending = next(receive(fd, 0.2, "PRE", verbose), None)
+    pending = next(receive(fd, pre_wait, "PRE", verbose), None)
     if pending is not None:
         detail = f" {ReplyHeader.unpack(pending)}" if len(pending) == 64 and pending[0] == 2 else ""
         raise RuntimeError(f"Unsolicited report pending. Skipping write.{detail}")
@@ -236,9 +237,19 @@ def transact(
     verbose: bool,
     *,
     expected_size: int | None = None,
+    pre_wait: float = 0.2,
 ) -> bytes:
-    reply, frame = _exchange(fd, request, seconds, verbose, expected_size=expected_size)
+    reply, frame = _exchange(
+        fd, request, seconds, verbose, expected_size=expected_size, pre_wait=pre_wait
+    )
     return frame[8 : 8 + reply.size]
+
+
+def resolve_default_mode(explicit_mode: str | None, *, is_tty: bool) -> str:
+    """Default to the interactive TUI on a TTY, or passive listen otherwise."""
+    if explicit_mode is not None:
+        return explicit_mode
+    return "tui" if is_tty else "listen"
 
 
 def format_eq_slot(name: str, slot: bytes) -> str:
@@ -414,8 +425,9 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     actions = parser.add_mutually_exclusive_group()
-    parser.set_defaults(mode="listen")
+    parser.set_defaults(mode=None)
     for name, help_text in [
+        ("tui", "launch interactive EQ and EU-mode TUI (default on a TTY)"),
         ("list", "list matching vendor HID nodes"),
         ("info", "read HVCI version, firmware, DFU IDs, jack, EU, EQ and headset status"),
         ("query", "show factory EU mode (independent of current gain)"),
@@ -424,7 +436,7 @@ def main() -> int:
         ("disable-eq", "request flat EQ for playback and microphone (experimental)"),
         ("eu-off", "disable EU mode for this session (+6 dB)"),
         ("eu-on", "restore factory gain on the A2155"),
-        ("listen", "listen passively for input reports (default)"),
+        ("listen", "listen passively for input reports (default when non-interactive)"),
         ("get-input", "read the last input report via GET_REPORT (can be stale)"),
     ]:
         actions.add_argument(
@@ -494,15 +506,18 @@ def main() -> int:
         args.mode = "eq-peq"
     elif args.eq_file is not None:
         args.mode = "eq-file"
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    args.mode = resolve_default_mode(args.mode, is_tty=is_tty)
 
-    eq_mode = args.mode in ("eq-preset", "eq-peq", "eq-file")
+    eq_mode = args.mode in ("eq-preset", "eq-peq", "eq-file", "tui")
     if args.eq_slot != "48k" and not eq_mode:
-        parser.error("--eq-slot requires --eq-preset, --eq-peq, or --eq-file")
-    if (args.eq_preamp is not None or args.eq_rate is not None) and args.mode not in (
-        "eq-peq",
-        "eq-file",
-    ):
-        parser.error("--eq-preamp and --eq-rate require --eq-peq or --eq-file")
+        parser.error("--eq-slot requires --eq-preset, --eq-peq, --eq-file, or --tui")
+    if args.eq_preamp is not None and args.mode not in ("eq-peq", "eq-file"):
+        parser.error("--eq-preamp requires --eq-peq or --eq-file")
+    if args.eq_rate is not None and args.mode not in ("eq-peq", "eq-file", "tui"):
+        parser.error("--eq-rate requires --eq-peq, --eq-file, or --tui")
+    if args.mode == "tui" and not is_tty:
+        raise RuntimeError("--tui requires an interactive terminal (TTY).")
 
     eq_specs: list[eq_dsp.FilterSpec] = []
     eq_preamp = args.eq_preamp or 0.0
@@ -519,6 +534,8 @@ def main() -> int:
             eq_preamp += file_preamp
             _, _, stages, _ = eq_dsp.SLOTS[args.eq_slot]
             eq_dsp.encode_bank(eq_specs, stages=stages, preamp_db=eq_preamp, fs=eq_rate)
+        elif args.mode == "tui" and not 8000.0 <= eq_rate <= 192000.0:
+            raise ValueError("DSP sample rate must be in [8000, 192000] Hz")
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
 
@@ -534,6 +551,26 @@ def main() -> int:
     fd = os.open(node, flags | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         verify(fd)
+        if args.mode == "tui":
+            try:
+                import cs46l06_tui
+            except ModuleNotFoundError as exc:
+                if exc.name in ("textual", "rich"):
+                    raise RuntimeError(
+                        "Interactive TUI requires 'textual' (see requirements.txt or your "
+                        "distro package). Use --info, --eq-peq, --eu-off, or --listen for CLI mode."
+                    ) from exc
+                raise
+
+            cs46l06_tui.run_tui(
+                sys.modules[__name__],
+                fd,
+                node,
+                seconds=args.seconds or 2,
+                initial_slot=args.eq_slot,
+                initial_rate=eq_rate,
+            )
+            return 0
         if args.verbose:
             print(f"{node}: 05ac:110a vendor HID", file=sys.stderr, flush=True)
         run(

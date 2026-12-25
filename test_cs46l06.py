@@ -1,3 +1,4 @@
+import asyncio
 import fcntl
 import io
 import struct
@@ -11,6 +12,11 @@ from unittest.mock import Mock, patch
 import cs46l06
 import cs46l06_eq as eq_dsp
 import hid_descriptor as hid
+
+try:
+    import cs46l06_tui as tui
+except ModuleNotFoundError:
+    tui = None  # type: ignore[assignment]
 
 # The two HID interfaces on the A2155.
 VENDOR = bytes.fromhex("""
@@ -479,3 +485,220 @@ class EqDspTests(unittest.TestCase):
         self.assertEqual(sent[0][8:14], struct.pack("<HI", 1, 4))
         self.assertEqual(sent[1][8:16], bytes.fromhex("00 02 00 00 00 00 00 00"))
         self.assertIn("built-in EQ preset 4 (mode 2)", out.getvalue())
+
+    def test_high_shelf_q30_gain_redistribution_and_apo_roundtrip(self) -> None:
+        # +10 dB high shelf has b0 > 2.0 before attenuation; preamp must prevent Q2.30 overflow.
+        specs = [
+            eq_dsp.parse_filter_spec("pk:1000:-3:1.5"),
+            eq_dsp.parse_filter_spec("hs:4000:+10:0.71"),
+        ]
+        preamp = eq_dsp.recommended_preamp_db(specs, fs=48800.0)
+        self.assertLessEqual(preamp, -10.0)
+        words = eq_dsp.encode_bank(specs, stages=7, preamp_db=preamp, fs=48800.0)
+        freqs = [100.0, 1000.0, 4000.0, 12000.0]
+        quant = eq_dsp.frequency_response_db(words, freqs, fs=48800.0)
+        exact = eq_dsp.float_frequency_response_db(specs, freqs, preamp_db=preamp, fs=48800.0)
+        for q_db, e_db in zip(quant, exact, strict=True):
+            self.assertAlmostEqual(q_db, e_db, places=4)
+
+        entries = [(True, specs[0]), (False, specs[1])]
+        text = eq_dsp.format_apo_text(preamp, entries)
+        parsed_pre, parsed_entries = eq_dsp.parse_apo_entries(text, include_off=True)
+        self.assertAlmostEqual(parsed_pre, preamp, places=2)
+        self.assertEqual([(on, s.kind) for on, s in parsed_entries], [(True, "pk"), (False, "hs")])
+        self.assertAlmostEqual(parsed_entries[0][1].gain_db, -3.0, places=2)
+
+
+class TuiTests(unittest.TestCase):
+    def test_default_mode_resolution(self) -> None:
+        self.assertEqual(cs46l06.resolve_default_mode(None, is_tty=True), "tui")
+        self.assertEqual(cs46l06.resolve_default_mode(None, is_tty=False), "listen")
+        self.assertEqual(cs46l06.resolve_default_mode("info", is_tty=True), "info")
+        self.assertEqual(cs46l06.resolve_default_mode("listen", is_tty=True), "listen")
+
+    @unittest.skipIf(tui is None, "textual not installed")
+    def test_tui_state_editing_and_slots(self) -> None:
+        state = tui.TuiState()
+        self.assertEqual(state.active_slot, "48k")
+        self.assertEqual(len(state.current.bands), 7)
+        # Nudge Gain up on band 1 -> auto-enables band 1 and marks slot dirty.
+        self.assertTrue(state.nudge_band("gain", 1, "coarse"))
+        self.assertTrue(state.current.bands[0].enabled)
+        self.assertAlmostEqual(state.current.bands[0].gain_db, 2.0)
+        self.assertTrue(state.current.dirty)
+
+        # Auto-preamp cancels the +2 dB shelf boost.
+        rec = state.auto_preamp()
+        self.assertLessEqual(rec, -2.0)
+        self.assertLessEqual(state.current.peak_gain_db(), 0.05)
+
+        # Switching to slot4 enforces 3 stages and remembers 48k state separately.
+        state.select_slot("slot4")
+        self.assertEqual(len(state.current.bands), 3)
+        self.assertFalse(state.current.dirty)
+        state.select_slot("48k")
+        self.assertAlmostEqual(state.current.bands[0].gain_db, 2.0)
+
+        # APO dump/load round-trip preserves ON and OFF bands.
+        apo_in = (
+            "Preamp: -3.5 dB\n"
+            "Filter 1: ON PK Fc 1200 Hz Gain -5 dB Q 2.0\n"
+            "Filter 2: OFF HS Fc 8000 Hz Gain 2 dB Q 0.71\n"
+        )
+        active_cnt = state.load_apo_text(apo_in, source="test.txt")
+        self.assertEqual(active_cnt, 1)
+        self.assertAlmostEqual(state.current.preamp_db, -3.5)
+        self.assertTrue(state.current.bands[0].enabled)
+        self.assertFalse(state.current.bands[1].enabled)
+        self.assertIn("Filter 1: ON PK Fc 1200 Hz", state.dump_apo_text())
+
+        # Reject APO file with > 3 active filters on slot4.
+        state.select_slot("slot4")
+        too_many = "\n".join(
+            f"Filter {i}: ON PK Fc {100 * i} Hz Gain -2 dB Q 1.0" for i in range(1, 5)
+        )
+        with self.assertRaisesRegex(ValueError, "at most 3"):
+            state.load_apo_text(too_many, source="big.txt")
+
+    @unittest.skipIf(tui is None, "textual not installed")
+    def test_plot_renderer_braille_and_clipping(self) -> None:
+        specs = [eq_dsp.parse_filter_spec("pk:1000:+6:2")]
+        grid_hi, _, _, peak_hi = tui.render_response_plot(
+            specs, 40, 8, preamp_db=0.0, fs=48800.0, selected_freq=1000.0
+        )
+        self.assertEqual((len(grid_hi), len(grid_hi[0])), (8, 40))
+        self.assertGreater(peak_hi, 5.5)
+        styles_hi = {style for row in grid_hi for _, style in row}
+        self.assertIn("clip", styles_hi)
+        self.assertIn("zero", styles_hi)
+
+        grid_lo, _, _, peak_lo = tui.render_response_plot(
+            specs, 40, 8, preamp_db=-6.5, fs=48800.0, selected_freq=1000.0
+        )
+        self.assertLess(peak_lo, 0.0)
+        styles_lo = {style for row in grid_lo for _, style in row}
+        self.assertIn("curve", styles_lo)
+        self.assertNotIn("clip", styles_lo)
+
+    @unittest.skipIf(tui is None, "textual not installed")
+    def test_adapter_session_and_textual_pilot(self) -> None:
+        ver = bytes.fromhex("02 00 06 01 01 00 00 00") + bytes(56)
+        info_payload = bytes(32) + bytes.fromhex("00 05 06 02 00 00 00 00")
+        dev_info = bytes.fromhex("02 07 00 00 01 00 28 00") + info_payload + bytes(16)
+        dfu_ids = bytes.fromhex("02 08 00 00 01 00 08 00 ac 05 00 00 1a f0 00 00 50 26") + bytes(46)
+        jack = bytes.fromhex("02 1b 00 00 01 00 01 00 01") + bytes(55)
+        factory = bytes.fromhex("02 33 00 00 01 00 03 00 01 00 00") + bytes(53)
+        eq_flat = bytearray(bytes.fromhex("02 0d 00 00 01 00 14 00") + bytes(56))
+        eq_flat[8] = 1
+        headset = bytes.fromhex("02 09 00 00 01 00 04 00 00 00 00 00") + bytes(52)
+        eu_off_ack = bytes.fromhex("02 17 00 00 01 00 00 00") + bytes(56)
+        bad_factory = bytes.fromhex("02 33 00 00 01 00 03 00 00 00 00") + bytes(53)
+
+        replies = [
+            ver,
+            dev_info,
+            dfu_ids,
+            jack,
+            factory,
+            bytes(eq_flat),
+            headset,
+            factory,
+            eu_off_ack,
+            bad_factory,
+        ]
+        sent: list[bytes] = []
+
+        def write(fd: int, data: bytes) -> int:
+            sent.append(data)
+            return len(data)
+
+        reads = [it for frame in replies for it in (iter(()), iter([frame]))]
+        session = tui.AdapterSession(cs46l06, 42, "/dev/hidraw99")
+        with (
+            patch.object(cs46l06, "receive", side_effect=reads),
+            patch("cs46l06.os.write", write),
+        ):
+            info = session.refresh(initial=True)
+            self.assertEqual(info.firmware, "2.6.5.0")
+            self.assertEqual(info.jack_label, "PLUGGED")
+            self.assertIsNone(info.session_eu)
+
+            # Exercise real Textual mouse clicks & EU confirmation modal via pilot.
+            state = tui.TuiState(info)
+
+            async def exercise_app() -> None:
+                async with tui.CS46L06App(session, state).run_test(size=(100, 28)) as pilot:
+                    await pilot.click("#gain-inc")
+                    await pilot.click("#btn-auto-pre")
+                    await pilot.click("#slot-slot4")
+                    self.assertEqual(state.active_slot, "slot4")
+                    await pilot.click("#slot-48k")
+                    await pilot.click("#btn-eu-off")
+                    await pilot.click("#eu-off")
+                    await pilot.pause()
+
+            asyncio.run(exercise_app())
+            self.assertTrue(state.current.bands[0].enabled)
+            self.assertAlmostEqual(state.current.bands[0].gain_db, 0.5)
+            self.assertLessEqual(state.current.preamp_db, -0.5)
+            self.assertIs(info.session_eu, False)
+            with self.assertRaisesRegex(RuntimeError, "factory profile"):
+                session.set_eu_mode(True)
+        self.assertEqual(sent[-2], cs46l06.GAIN["eu-off"])
+        self.assertEqual(sent[-1], cs46l06.QUERY)
+
+    @unittest.skipIf(tui is None, "textual not installed")
+    def test_curve_direct_mouse_editing(self) -> None:
+        from textual import events
+
+        info = tui.AdapterInfo(device_path="/dev/hidraw99", firmware="2.6.5.0", jack_raw=1)
+        session = tui.AdapterSession(cs46l06, 42, "/dev/hidraw99")
+        session.info = info
+        state = tui.TuiState(info)
+        state.current.bands[0].enabled = True
+        state.current.bands[0].freq_hz = 100.0
+        state.current.bands[0].gain_db = 4.0
+
+        async def exercise_curve() -> None:
+            async with tui.CS46L06App(session, state).run_test(size=(120, 32)) as pilot:
+                await pilot.pause()
+                plot = pilot.app.query_one("#plot", tui.FrequencyPlot)
+                # 1. Drag open curve space -> moves selected band 0 without text selection.
+                await pilot.mouse_down("#plot", offset=(45, 7))
+                await pilot.hover("#plot", offset=(52, 9))
+                self.assertEqual(pilot.app.screen.selections, {})
+                await pilot.mouse_up("#plot", offset=(52, 9))
+                await pilot.pause()
+                self.assertGreater(state.current.bands[0].freq_hz, 500.0)
+                self.assertLess(state.current.bands[0].gain_db, 0.0)
+                self.assertIsNone(plot._drag_y_range)
+
+                # 2. Ctrl+click open space -> spawns next free band (index 1) as PK at high freq.
+                await pilot.mouse_down("#plot", offset=(22, 3), control=True)
+                await pilot.mouse_up("#plot", offset=(22, 3))
+                await pilot.pause()
+                self.assertEqual(state.selected_index, 1)
+                self.assertTrue(state.current.bands[1].enabled)
+                self.assertEqual(state.current.bands[1].kind, "pk")
+                self.assertGreater(state.current.bands[1].gain_db, 0.0)
+
+                # 3. Scroll wheel over plot -> raises Q; Shift+Scroll -> fine-nudges Gain +0.1 dB.
+                q_before = state.current.bands[1].q
+                g_before = state.current.bands[1].gain_db
+                plot.post_message(events.MouseScrollUp(plot, 22, 3, 0, 0, 0, False, False, False))
+                await pilot.pause()
+                self.assertGreater(state.current.bands[1].q, q_before)
+                plot.post_message(events.MouseScrollUp(plot, 22, 3, 0, 0, 0, True, False, False))
+                await pilot.pause()
+                self.assertAlmostEqual(state.current.bands[1].gain_db, g_before + 0.1, places=2)
+
+                # 4. Right-click band 1 -> toggles it OFF; Shift+Right-click -> cycles type & enables.
+                await pilot.click("#plot", offset=(22, 3), button=3)
+                await pilot.pause()
+                self.assertFalse(state.current.bands[1].enabled)
+                await pilot.click("#plot", offset=(22, 3), button=3, shift=True)
+                await pilot.pause()
+                self.assertTrue(state.current.bands[1].enabled)
+                self.assertEqual(state.current.bands[1].kind, "ls")
+
+        asyncio.run(exercise_curve())
