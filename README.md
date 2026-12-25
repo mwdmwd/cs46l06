@@ -2,9 +2,21 @@
 
 `cs46l06.py` controls the Apple USB-C headphone adapter via Linux hidraw.
 Tested on the A2155 (`05ac:110a`, bcdDevice `26.50`).
-Use `--list` to find the vendor interface, `--info` for a read-only status summary, and `-v` to show full reports and decoded reply headers.
+Use `--list` to find the vendor interface, `--info` for a read-only status summary, `--eq-peq` / `--eq-file` / `--eq-preset` to program the onboard 7-band DSP EQ, and `-v` to show full reports and decoded reply headers.
 `cs46l06-control.py` speaks the same mailbox over Linux `usbfs` / UAC `AudioControl` MEM transfers and adds `dfu-status` / `dfu-exit` helpers for `05ac:f01a`.
 Lower playback volume before switching to full gain.
+
+```sh
+# Load an inline 3-band hardware PEQ (mode 4, volatile until USB unplug)
+./cs46l06.py --eq-preamp -4.0 --eq-peq ls:105:+3.5:0.71 pk:3000:-4.0:2.0 hs:10000:-2.0:0.71
+
+# Load an EqualizerAPO / AutoEq preset file (up to 7 biquads on 48k/192k/mic, 3 on slot4)
+./cs46l06.py --eq-file headphone-autoeq.txt
+
+# Select built-in ROM preset 0..4 (mode 2) or restore flat EQ (mode 1)
+./cs46l06.py --eq-preset 4
+./cs46l06.py --disable-eq
+```
 
 ## HVCI commands
 

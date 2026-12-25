@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import cs46l06
+import cs46l06_eq as eq_dsp
 import hid_descriptor as hid
 
 # The two HID interfaces on the A2155.
@@ -366,3 +367,115 @@ class CommandTests(unittest.TestCase):
         self.assertIn("EU mode ON", self.command("eu-on", self.FACTORY, ack))
         with self.assertRaisesRegex(RuntimeError, "Expected 0 payload bytes"):
             self.command("eu-on", self.FACTORY, ack[:6] + b"\x04" + ack[7:])
+
+
+class EqDspTests(unittest.TestCase):
+    def test_q30_word_order_and_signs(self) -> None:
+        # Standard RBJ peaking filter: verify [+b0, +b1, -a1, -a2, +b2] in signed Q2.30.
+        spec = eq_dsp.parse_filter_spec("pk:1000:-12:2")
+        b0, b1, b2, a1, a2 = eq_dsp.biquad_coeffs(spec, fs=48000.0)
+        words = eq_dsp.encode_bank([spec], stages=7, fs=48000.0)
+        self.assertEqual(len(words), 35)
+        self.assertEqual(words[0], round(b0 * eq_dsp.Q30))
+        self.assertEqual(words[1], round(b1 * eq_dsp.Q30))
+        self.assertEqual(words[2], round(-a1 * eq_dsp.Q30))
+        self.assertEqual(words[3], round(-a2 * eq_dsp.Q30))
+        self.assertEqual(words[4], round(b2 * eq_dsp.Q30))
+        # Unused stages 1..6 must be unity bypass [0x40000000, 0, 0, 0, 0].
+        for s in range(1, 7):
+            self.assertEqual(words[5 * s : 5 * s + 5], [eq_dsp.Q30, 0, 0, 0, 0])
+
+    def test_apo_parser_and_preamp(self) -> None:
+        apo = """
+        # AutoEq example
+        Preamp: -4.2 dB
+        Filter 1: ON LSC Fc 105 Hz Gain 3.5 dB Q 0.71
+        Filter 2: OFF PK Fc 500 Hz Gain 10 dB Q 2.0
+        Filter 3: ON PK Fc 3000 Hz Gain -6.0 dB Q 2.5
+        Filter 4: ON HSC Fc 10000 Hz Gain -2.0 dB Q 0.71
+        Filter 5: ON HPQ Fc 30 Hz Q 0.707
+        """
+        preamp, specs = eq_dsp.parse_apo_text(apo)
+        self.assertAlmostEqual(preamp, -4.2)
+        self.assertEqual([s.kind for s in specs], ["ls", "pk", "hs", "hp"])
+        words = eq_dsp.encode_bank(specs, stages=7, preamp_db=preamp, fs=48800.0)
+        self.assertEqual(len(words), 35)
+        self.assertLessEqual(eq_dsp.max_gain_db(words, fs=48800.0), 0.2)
+
+    def test_validation_guards(self) -> None:
+        with self.assertRaisesRegex(ValueError, "at most 3"):
+            eq_dsp.encode_bank([eq_dsp.parse_filter_spec("pk:1000:-3:1")] * 4, stages=3)
+        with self.assertRaisesRegex(ValueError, "Frequency"):
+            eq_dsp.biquad_coeffs(eq_dsp.parse_filter_spec("pk:25000:-3:1"), fs=48000.0)
+        with self.assertRaisesRegex(ValueError, "Unstable"):
+            eq_dsp.parse_filter_spec("q30:0x40000000,0,0x7fffffff,0,0")
+        with self.assertRaisesRegex(ValueError, "192k"):
+            eq_dsp.build_preset_frame("192k", 0)
+        with self.assertRaisesRegex(ValueError, "0..4"):
+            eq_dsp.build_preset_frame("48k", 5)
+
+    def test_frame_chunking_and_run_peq(self) -> None:
+        words = eq_dsp.encode_bank([eq_dsp.parse_filter_spec("pk:1000:-6:2")], stages=7, fs=48800.0)
+        frames = eq_dsp.build_load_frames("48k", words)
+        self.assertEqual(len(frames), 3)
+        # Offsets and counts: (0, 13), (13, 13), (26, 9) -> 35 words total.
+        self.assertEqual([(f[10], f[11]) for f in frames], [(0, 13), (13, 13), (26, 9)])
+        self.assertEqual(
+            [f[10:12] for f in eq_dsp.build_load_frames("slot4", [eq_dsp.Q30, 0, 0, 0, 0] * 3)],
+            [b"\x00\x0d", b"\x0d\x02"],
+        )
+
+        ack_0b = bytes.fromhex("02 0b 00 00 01 00 00 00") + bytes(56)
+        ack_0c = bytes.fromhex("02 0c 00 00 01 00 04 00 01 01 01 01") + bytes(52)
+        status_0d = bytearray(bytes.fromhex("02 0d 00 00 01 00 14 00") + bytes(56))
+        status_0d[8] = 4
+        replies = [ack_0b, ack_0b, ack_0b, ack_0c, bytes(status_0d)]
+        sent: list[bytes] = []
+
+        def write(fd: int, data: bytes) -> int:
+            sent.append(data)
+            return len(data)
+
+        reads = [it for frame in replies for it in (iter(()), iter([frame]))]
+        with (
+            patch.object(cs46l06, "receive", side_effect=reads),
+            patch("cs46l06.os.write", write),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            cs46l06.run(
+                42,
+                "eq-peq",
+                2,
+                False,
+                eq_slot="48k",
+                eq_specs=[eq_dsp.parse_filter_spec("pk:1000:-6:2")],
+                eq_rate=48800.0,
+            )
+        self.assertEqual([f[1] for f in sent], [0x0B, 0x0B, 0x0B, 0x0C, 0x0D])
+        self.assertEqual(sent[3][8:16], bytes.fromhex("00 04 00 00 00 00 00 00"))
+        self.assertIn("loaded 1/7 biquads @ 48800 Hz (mode 4)", out.getvalue())
+
+    def test_run_eq_preset(self) -> None:
+        ack_0a = bytes.fromhex("02 0a 00 00 01 00 00 00") + bytes(56)
+        ack_0c = bytes.fromhex("02 0c 00 00 01 00 04 00 01 01 01 01") + bytes(52)
+        status_0d = bytearray(bytes.fromhex("02 0d 00 00 01 00 14 00") + bytes(56))
+        status_0d[8], status_0d[9] = (2, 4)
+        sent: list[bytes] = []
+
+        def write(fd: int, data: bytes) -> int:
+            sent.append(data)
+            return len(data)
+
+        reads = [
+            it for frame in (ack_0a, ack_0c, bytes(status_0d)) for it in (iter(()), iter([frame]))
+        ]
+        with (
+            patch.object(cs46l06, "receive", side_effect=reads),
+            patch("cs46l06.os.write", write),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            cs46l06.run(42, "eq-preset", 2, False, eq_slot="48k", eq_preset=4)
+        self.assertEqual([f[1] for f in sent], [0x0A, 0x0C, 0x0D])
+        self.assertEqual(sent[0][8:14], struct.pack("<HI", 1, 4))
+        self.assertEqual(sent[1][8:16], bytes.fromhex("00 02 00 00 00 00 00 00"))
+        self.assertIn("built-in EQ preset 4 (mode 2)", out.getvalue())

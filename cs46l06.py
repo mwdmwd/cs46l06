@@ -24,6 +24,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+import cs46l06_eq as eq_dsp
 import hid_descriptor as hid
 
 # All requests include output report ID 1.
@@ -186,8 +187,15 @@ def receive(
         yield frame
 
 
-def _exchange(fd: int, request: bytes, seconds: float, verbose: bool) -> tuple[ReplyHeader, bytes]:
-    expected = REPLY_SIZES[request]
+def _exchange(
+    fd: int,
+    request: bytes,
+    seconds: float,
+    verbose: bool,
+    *,
+    expected_size: int | None = None,
+) -> tuple[ReplyHeader, bytes]:
+    expected = REPLY_SIZES[request] if expected_size is None else expected_size
     # Numbered HID reports include their ID. Require the exact opcode and
     # argument echo, especially for EU-on, where an old EU-off ACK is invalid.
     # Opcode 0x00 replaces the echoed argument with the protocol version.
@@ -221,8 +229,15 @@ def _exchange(fd: int, request: bytes, seconds: float, verbose: bool) -> tuple[R
     return reply, frame
 
 
-def transact(fd: int, request: bytes, seconds: float, verbose: bool) -> bytes:
-    reply, frame = _exchange(fd, request, seconds, verbose)
+def transact(
+    fd: int,
+    request: bytes,
+    seconds: float,
+    verbose: bool,
+    *,
+    expected_size: int | None = None,
+) -> bytes:
+    reply, frame = _exchange(fd, request, seconds, verbose, expected_size=expected_size)
     return frame[8 : 8 + reply.size]
 
 
@@ -248,7 +263,18 @@ def format_headset_id(data: bytes) -> str:
     return f"iPHS ID 0x{headset:08x}, no headset ID in the low word."
 
 
-def run(fd: int, mode: str, seconds: float, verbose: bool) -> None:
+def run(
+    fd: int,
+    mode: str,
+    seconds: float,
+    verbose: bool,
+    *,
+    eq_slot: str = "48k",
+    eq_preset: int | None = None,
+    eq_specs: Sequence[eq_dsp.FilterSpec] = (),
+    eq_preamp: float = 0.0,
+    eq_rate: float = eq_dsp.DEFAULT_DSP_RATE,
+) -> None:
     if mode == "listen":
         print(f"Listening for {seconds:g} s. No output reports.", file=sys.stderr, flush=True)
         for _ in receive(fd, seconds, "IN", verbose, passive=True):
@@ -299,6 +325,55 @@ def run(fd: int, mode: str, seconds: float, verbose: bool) -> None:
     if mode == "headset-id":
         data = transact(fd, HEADSET_ID, seconds, verbose)
         print(format_headset_id(data))
+        return
+    if mode == "eq-preset":
+        assert eq_preset is not None
+        stage_req = eq_dsp.build_preset_frame(eq_slot, eq_preset)
+        commit_req = eq_dsp.build_mode_frame(eq_slot, 2)
+        transact(fd, stage_req, seconds, verbose, expected_size=0)
+        transact(fd, commit_req, seconds, verbose, expected_size=4)
+        eq = transact(fd, EQ_STATUS, seconds, verbose)
+        _, pair_idx, _, _ = eq_dsp.SLOTS[eq_slot]
+        slot_bytes = eq[pair_idx * 5 : pair_idx * 5 + 5]
+        active_mode = slot_bytes[0]
+        active_preset = int.from_bytes(slot_bytes[1:5], "little")
+        if active_mode != 2 or active_preset != eq_preset:
+            raise RuntimeError(
+                f"EQ readback mismatch on {eq_slot}: mode={active_mode}, preset={active_preset}."
+            )
+        print(f"Slot {eq_slot}: activated built-in EQ preset {eq_preset} (mode 2).")
+        return
+    if mode in ("eq-peq", "eq-file"):
+        _, pair_idx, stages, _ = eq_dsp.SLOTS[eq_slot]
+        words = eq_dsp.encode_bank(eq_specs, stages=stages, preamp_db=eq_preamp, fs=eq_rate)
+        peak = eq_dsp.max_gain_db(words, fs=eq_rate)
+        if peak > 0.5:
+            print(
+                f"Warning: peak EQ gain is {peak:+.2f} dB; consider --eq-preamp {-peak:.1f} "
+                "to avoid digital clipping.",
+                file=sys.stderr,
+                flush=True,
+            )
+        if verbose:
+            for idx in range(stages):
+                chunk = words[5 * idx : 5 * idx + 5]
+                hex_words = " ".join(f"{w & 0xFFFFFFFF:08x}" for w in chunk)
+                print(f"EQ stage {idx}: {hex_words}", file=sys.stderr, flush=True)
+        for req in eq_dsp.build_load_frames(eq_slot, words):
+            transact(fd, req, seconds, verbose, expected_size=0)
+        transact(fd, eq_dsp.build_mode_frame(eq_slot, 4), seconds, verbose, expected_size=4)
+        eq = transact(fd, EQ_STATUS, seconds, verbose)
+        active_mode = eq[pair_idx * 5]
+        if active_mode != 4:
+            raise RuntimeError(
+                f"EQ readback mismatch on {eq_slot}: mode={active_mode}, expected 4."
+            )
+        summary = ", ".join(spec.describe() for spec in eq_specs) or "flat"
+        preamp_note = f", preamp {eq_preamp:+g} dB" if eq_preamp else ""
+        print(
+            f"Slot {eq_slot}: loaded {len(eq_specs)}/{stages} biquads @ {eq_rate:g} Hz"
+            f"{preamp_note} (mode 4): {summary}."
+        )
         return
     if mode == "eq-status":
         data = transact(fd, EQ_STATUS, seconds, verbose)
@@ -355,6 +430,47 @@ def main() -> int:
         actions.add_argument(
             "--" + name, dest="mode", action="store_const", const=name, help=help_text
         )
+    actions.add_argument(
+        "--eq-preset",
+        type=int,
+        choices=range(5),
+        metavar="0..4",
+        help="activate a built-in ROM EQ preset (0-4) via 0x0A + mode 2",
+    )
+    actions.add_argument(
+        "--eq-peq",
+        nargs="+",
+        metavar="SPEC",
+        help="load custom hardware biquads via 0x0B + mode 4 "
+        "(e.g. pk:1000:-6:2 ls:105:+3.5:0.71 hs:8000:-2:0.71 lp:12000 hp:40 no:3000:4 q30:...)",
+    )
+    actions.add_argument(
+        "--eq-file",
+        type=Path,
+        metavar="FILE",
+        help="load an EqualizerAPO / AutoEq text preset via 0x0B + mode 4",
+    )
+    parser.add_argument(
+        "--eq-slot",
+        choices=tuple(eq_dsp.SLOTS),
+        default="48k",
+        help="target EQ slot for --eq-preset/--eq-peq/--eq-file (default 48k)",
+    )
+    parser.add_argument(
+        "--eq-preamp",
+        type=float,
+        default=None,
+        metavar="DB",
+        help="preamp gain in dB for --eq-peq/--eq-file (adds to Preamp: in --eq-file)",
+    )
+    parser.add_argument(
+        "--eq-rate",
+        type=float,
+        default=None,
+        metavar="HZ",
+        help=f"internal DSP sample rate in Hz (default {eq_dsp.DEFAULT_DSP_RATE:g}; "
+        "measured 48660-48980 Hz across two A2155 units)",
+    )
     parser.add_argument(
         "--device",
         type=Path,
@@ -372,6 +488,40 @@ def main() -> int:
         help="listen time per reply, 1-60 seconds (default 5 passive, 2 active)",
     )
     args = parser.parse_args()
+    if args.eq_preset is not None:
+        args.mode = "eq-preset"
+    elif args.eq_peq is not None:
+        args.mode = "eq-peq"
+    elif args.eq_file is not None:
+        args.mode = "eq-file"
+
+    eq_mode = args.mode in ("eq-preset", "eq-peq", "eq-file")
+    if args.eq_slot != "48k" and not eq_mode:
+        parser.error("--eq-slot requires --eq-preset, --eq-peq, or --eq-file")
+    if (args.eq_preamp is not None or args.eq_rate is not None) and args.mode not in (
+        "eq-peq",
+        "eq-file",
+    ):
+        parser.error("--eq-preamp and --eq-rate require --eq-peq or --eq-file")
+
+    eq_specs: list[eq_dsp.FilterSpec] = []
+    eq_preamp = args.eq_preamp or 0.0
+    eq_rate = eq_dsp.DEFAULT_DSP_RATE if args.eq_rate is None else args.eq_rate
+    try:
+        if args.mode == "eq-preset":
+            eq_dsp.build_preset_frame(args.eq_slot, args.eq_preset)
+        elif args.mode == "eq-peq":
+            eq_specs = [eq_dsp.parse_filter_spec(s) for s in args.eq_peq]
+            _, _, stages, _ = eq_dsp.SLOTS[args.eq_slot]
+            eq_dsp.encode_bank(eq_specs, stages=stages, preamp_db=eq_preamp, fs=eq_rate)
+        elif args.mode == "eq-file":
+            file_preamp, eq_specs = eq_dsp.parse_apo_text(args.eq_file.read_text(encoding="utf-8"))
+            eq_preamp += file_preamp
+            _, _, stages, _ = eq_dsp.SLOTS[args.eq_slot]
+            eq_dsp.encode_bank(eq_specs, stages=stages, preamp_db=eq_preamp, fs=eq_rate)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+
     candidates = devices()
     if args.mode == "list":
         if args.device:
@@ -386,7 +536,17 @@ def main() -> int:
         verify(fd)
         if args.verbose:
             print(f"{node}: 05ac:110a vendor HID", file=sys.stderr, flush=True)
-        run(fd, args.mode, args.seconds or (5 if args.mode == "listen" else 2), args.verbose)
+        run(
+            fd,
+            args.mode,
+            args.seconds or (5 if args.mode == "listen" else 2),
+            args.verbose,
+            eq_slot=args.eq_slot,
+            eq_preset=args.eq_preset,
+            eq_specs=eq_specs,
+            eq_preamp=eq_preamp,
+            eq_rate=eq_rate,
+        )
     finally:
         os.close(fd)
     return 0
