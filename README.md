@@ -143,11 +143,38 @@ On `0x0C`, Apple requests flat EQ on the first three slots (`00 01 00 01 00 01 0
 - **`0x0B` (Load custom RAM coefficients):** payload `{ u16 slot, u8 start_word, u8 count, u32 words[count] }` (`arg` and header `length` ignored).
   Accepts all four slots, `count <= 13` per report (`4 + 13 × 4 = 56` bytes, fitting one 64-byte HVCI report), arbitrary 32-bit word values, and exact bounds `start_word + count <= 35` (7 biquads × 5) for 48 kHz, 192 kHz, and Mic, and `<= 15` (3 biquads × 5) for Slot 4.
   On a fresh boot, mode `4` is rejected by `0x0C` on all slots; even a single `0x0B` call (including `count = 0`) arms mode `4` for that slot, including 192 kHz.
-- **`0x0C` (Select EQ mode):** four `[u8 b0, u8 mode]` pairs (`b0` accepts all `0..255`).
+- **`0x0C` (Select EQ mode):** four `[u8 b0, u8 mode]` pairs (`b0` accepts all `0..255`; scope checks across `0..255` showed no effect on L/R channel routing or ~1 ms mode-switch step time).
   `mode` accepts only powers of two: `0` (preserve), `1` (flat), `2` (built-in preset from `0x0A`), and `4` (custom RAM from `0x0B`).
   Requesting an unarmed or invalid mode returns status `-3` with four per-slot result bytes (`01` ok, `00` rejected) and leaves all four modes unchanged.
   Read `0x0D` to check what took effect.
-- **Acoustic status:** We verified a 1 kHz output still plays in mode `2` (`preset 0`), and Slot 4's 3-biquad capacity aligns with the hardware sidetone mixer path exposed in TRRS mode, but the frequency response of `0x0A` presets `0..4` and the fixed-point coefficient format of `0x0B` / mode `4` have not yet been measured acoustically.
+
+#### Oscilloscope verification (`0x0A` presets & `0x0B` hardware PEQ)
+
+Measured into a stereo test load on a 12-bit oscilloscope (1 MSa/s raw captures, synchronous DFT across 40 Hz-20 kHz, symmetric on both L and R):
+
+- **Biquad coefficient format (`0x0B`, mode `4`):** signed two's-complement **Q2.30** (`+1.0 = 0x40000000`, range `[-2.0, +2.0)`).
+  Each 5-word section uses Cirrus-style ordering `[+b0, +b1, -a1, -a2, +b2]` (positive feedback sign convention):
+
+  ```text
+  y[n] = w0*x[n] + w1*x[n-1] + w4*x[n-2] + w2*y[n-1] + w3*y[n-2]
+  H(z) = (w0 + w1*z^-1 + w4*z^-2) / (1 - w2*z^-1 - w3*z^-2)
+  ```
+
+- **Cascade & shadow buffering:** all 7 biquads (words `0..34`) run in series on both channels.
+  RAM initializes to zero at boot (muting audio in mode `4`), so unused stages must be set to unity `[0x40000000, 0, 0, 0, 0]`.
+  `0x0B` writes to staging RAM without affecting live audio until `0x0C` (`00 04`) commits it.
+- **Internal DSP clock (`fs_dsp`) & on-chip ASRC:** while a 10,000 Hz tone played at 10,000 Hz exactly, sweeping the exact zero of `H(z) = 0.5*(1 + z^-2)` (which lies at `fs_dsp / 4`) revealed that the internal biquad clock runs slightly above 48 kHz and varies per unit:
+  - Unit A: `-64.5 dB` notch at `12,245 Hz` → **`fs_dsp ≈ 48,980 Hz`** (`+2.04%`).
+  - Unit B: `-46.4 dB` notch around `12,165 Hz` → **`fs_dsp ≈ 48,660 Hz`** (`+1.38%`).
+    The ~320 Hz (`0.65%`) unit-to-unit difference confirms a crystal-less free-running internal oscillator bridged to the synchronous 48 kHz USB stream by an on-chip ASRC.
+    On Unit A (17 tones, 200 Hz-20 kHz):
+  - Single `-12.0 dB` RBJ peak @ `1000 Hz`, `Q = 2.0`: `0.179 dB` RMS error when designed for `48,000 Hz`, dropping to **`0.030 dB` RMS** (`0.055 dB` max; `-12.011 dB` @ 1 kHz) when designed for `48,980 Hz`.
+  - 3-stage cascade (`+4 dB` low-shelf @ 300 Hz, `-10 dB` peak @ 1500 Hz `Q = 3`, `-6 dB` high-shelf @ 4 kHz): `0.121 dB` RMS at `48,000 Hz`, dropping to **`0.0235 dB` RMS** (`0.056 dB` max) at `48,980 Hz`.
+- **Built-in Apple presets (`0x0A` `0..4`, mode `2`):**
+  - `P0`, `P1`, `P2`: flat (`±0.06 dB`, 200 Hz-20 kHz).
+  - `P3`: flat below 1 kHz, with upper-mid/treble dips at **`3 kHz` (`−2.93 dB`)** and **`9 kHz` (`−4.16 dB`)** (`−2.37 dB` @ 8 kHz).
+  - `P4`: full acoustic curve (identical L/R) with bass boost peaking **`+3.86 dB` @ `80 Hz`** (`+2.80 dB` @ 40 Hz, `+3.69 dB` @ 100 Hz), a deep **`−15.3 dB` notch @ `3 kHz`**, and a **`−7.5 dB` dip @ `7 kHz`** (`−6.0 dB` @ 6 kHz).
+  - Slot 4 (`0x08`, 3 biquads / 15 words) aligns with the hardware sidetone mixer path exposed in TRRS mode (not measured).
 
 ### USB playback rates
 
