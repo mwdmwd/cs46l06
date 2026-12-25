@@ -338,6 +338,102 @@ class CommandTests(unittest.TestCase):
         with self.assertRaisesRegex(control.Error, "dfuERROR.*Refusing DFU_DETACH_TO_APP"):
             control.operate_dfu(usb_err, "dfu-exit")
 
+    def test_control_eq_commands_over_uac_mem(self) -> None:
+        control = import_module("cs46l06-control")
+        ack_0b = bytes.fromhex("02 0b 00 00 01 00 00 00") + bytes(56)
+        ack_0a = bytes.fromhex("02 0a 00 00 01 00 00 00") + bytes(56)
+        ack_0c = bytes.fromhex("02 0c 00 00 01 00 04 00 01 01 01 01") + bytes(52)
+        status_custom = bytearray(bytes.fromhex("02 0d 00 00 01 00 14 00") + bytes(56))
+        status_custom[8] = 4
+        status_preset = bytearray(bytes.fromhex("02 0d 00 00 01 00 14 00") + bytes(56))
+        status_preset[8], status_preset[9] = (2, 4)
+        status_flat = bytearray(bytes.fromhex("02 0d 00 00 01 00 14 00") + bytes(56))
+        status_flat[8] = 1
+
+        # 1. eq-peq sends 3x 0x0B + 0x0C (mode 4) + 0x0D readback over UAC MEM 'HC'.
+        spec = eq_dsp.parse_filter_spec("pk:1000:-12:2")
+        words = eq_dsp.encode_bank([spec], stages=7, preamp_db=0.0, fs=48980.0)
+        eq_opts = {
+            "eq_dsp": eq_dsp,
+            "slot": "48k",
+            "specs": [spec],
+            "words": words,
+            "preamp": 0.0,
+            "rate": 48980.0,
+        }
+        usb = Mock(trace=False)
+        usb.transfer.side_effect = [
+            control.CHIP,
+            control.LOCKED,
+            None,
+            control.READY,
+            control.CHIP,
+            None,
+            ack_0b,
+            control.CHIP,
+            None,
+            ack_0b,
+            control.CHIP,
+            None,
+            ack_0b,
+            control.CHIP,
+            None,
+            ack_0c,
+            control.CHIP,
+            None,
+            bytes(status_custom),
+        ]
+        with redirect_stdout(io.StringIO()) as out:
+            control.CS46(usb, Mock(ac=0)).execute("eq-peq", eq_opts=eq_opts)
+        self.assertIn("Slot 48k: loaded 1/7 biquads @ 48980 Hz (mode 4)", out.getvalue())
+        box_writes = [
+            c.args[5] for c in usb.transfer.call_args_list if c.args[:3] == (0x21, 3, control.BOX)
+        ]
+        self.assertEqual([f[1] for f in box_writes], [0x0B, 0x0B, 0x0B, 0x0C, 0x0D])
+
+        # 2. eq-preset stages 0x0A + commits mode 2 + verifies 0x0D.
+        usb_p = Mock(trace=False)
+        usb_p.transfer.side_effect = [
+            control.CHIP,
+            control.READY,
+            None,
+            control.READY,
+            control.CHIP,
+            None,
+            ack_0a,
+            control.CHIP,
+            None,
+            ack_0c,
+            control.CHIP,
+            None,
+            bytes(status_preset),
+        ]
+        with redirect_stdout(io.StringIO()) as out:
+            control.CS46(usb_p, Mock(ac=0)).execute(
+                "eq-preset", eq_opts={"eq_dsp": eq_dsp, "slot": "48k", "preset": 4}
+            )
+        self.assertIn("Slot 48k: activated built-in EQ preset 4 (mode 2)", out.getvalue())
+
+        # 3. eq-flat commits mode 1 + verifies 0x0D.
+        usb_f = Mock(trace=False)
+        usb_f.transfer.side_effect = [
+            control.CHIP,
+            control.READY,
+            None,
+            control.READY,
+            control.CHIP,
+            None,
+            ack_0c,
+            control.CHIP,
+            None,
+            bytes(status_flat),
+        ]
+        with redirect_stdout(io.StringIO()) as out:
+            control.CS46(usb_f, Mock(ac=0)).execute(
+                "eq-flat", eq_opts={"eq_dsp": eq_dsp, "slot": "48k"}
+            )
+        self.assertIn("Slot 48k: set to flat EQ (mode 1)", out.getvalue())
+
     def test_pending_cl_reply_blocks_write(self) -> None:
         reply = bytes.fromhex("02 02 4c 43 01 00 00 00") + bytes(56)
         with (

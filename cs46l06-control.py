@@ -6,12 +6,16 @@ GNU/Linux recovery (stop playback first, leave the USB device connected):
     sudo python cs46l06-control.py dfu-status
     sudo python cs46l06-control.py dfu-exit
 
-Termux (install python, store this file in your private home directory):
+Termux (install python, store cs46l06-control.py and cs46l06_eq.py in your home directory):
     python cs46l06-control.py --su list
     python cs46l06-control.py --su --detach --trace diag
     python cs46l06-control.py --su --detach eu-off
     python cs46l06-control.py --su --detach eu-on
     python cs46l06-control.py --su --detach restore
+    python cs46l06-control.py --su --detach eq-peq --eq-preamp -4 --eq-peq ls:105:+3.5:0.71 pk:3000:-4:2
+    python cs46l06-control.py --su --detach eq-file --eq-file headphone-autoeq.txt
+    python cs46l06-control.py --su --detach eq-preset --eq-preset 4
+    python cs46l06-control.py --su --detach eq-flat
 
 An Android USB permission grant can also supply the device FD:
     termux-usb -l
@@ -39,6 +43,9 @@ import time
 APPLE = (0x05AC, 0x110A)
 APPLE_DFU = (0x05AC, 0xF01A)
 DFU_ACTIONS = {"dfu-status", "dfu-exit"}
+EQ_ACTIONS = {"eq-flat", "disable-eq", "eq-preset", "eq-peq", "eq-file"}
+EQ_SLOTS = ("48k", "192k", "mic", "slot4")
+DISABLE_EQ = bytes.fromhex("01 0c 00 00 00 00 08 00  00 01 00 01 00 01 00 00") + bytes(48)
 # UAC MEM selectors: 'ID' (chip ID), 'UL' (mailbox lock), 'HC' (HVCI command mailbox).
 ID, STATE, BOX = 0x4944, 0x554C, 0x4843
 CHIP, LOCKED, READY = b"EJVTDMDG", b"HMEMLOCK", b"HMEMUNLK"
@@ -464,6 +471,52 @@ def session(usb, original, target, detach):
                 raise Error(text)
 
 
+def _prepare_eq(opts):
+    """Validate EQ arguments and return a dict ready for CS46.execute()."""
+    if opts.action not in EQ_ACTIONS:
+        return None
+    try:
+        import cs46l06_eq as eq_dsp
+    except ModuleNotFoundError as exc:
+        raise Error("EQ commands require cs46l06_eq.py alongside cs46l06-control.py.") from exc
+    slot = opts.eq_slot
+    rate = eq_dsp.DEFAULT_DSP_RATE if opts.eq_rate is None else opts.eq_rate
+    preamp = opts.eq_preamp or 0.0
+    try:
+        if opts.action == "eq-preset":
+            eq_dsp.build_preset_frame(slot, opts.eq_preset)
+            return {"eq_dsp": eq_dsp, "slot": slot, "preset": opts.eq_preset}
+        if opts.action == "eq-peq":
+            specs = [eq_dsp.parse_filter_spec(s) for s in opts.eq_peq]
+            _, _, stages, _ = eq_dsp.SLOTS[slot]
+            words = eq_dsp.encode_bank(specs, stages=stages, preamp_db=preamp, fs=rate)
+            return {
+                "eq_dsp": eq_dsp,
+                "slot": slot,
+                "specs": specs,
+                "words": words,
+                "preamp": preamp,
+                "rate": rate,
+            }
+        if opts.action == "eq-file":
+            with open(opts.eq_file, encoding="utf-8") as f:
+                file_preamp, specs = eq_dsp.parse_apo_text(f.read())
+            preamp += file_preamp
+            _, _, stages, _ = eq_dsp.SLOTS[slot]
+            words = eq_dsp.encode_bank(specs, stages=stages, preamp_db=preamp, fs=rate)
+            return {
+                "eq_dsp": eq_dsp,
+                "slot": slot,
+                "specs": specs,
+                "words": words,
+                "preamp": preamp,
+                "rate": rate,
+            }
+        return {"eq_dsp": eq_dsp, "slot": slot}
+    except ValueError as exc:
+        raise Error(str(exc)) from exc
+
+
 class CS46:
     def __init__(self, usb, cfg):
         self.usb, self.cfg = usb, cfg
@@ -481,9 +534,11 @@ class CS46:
             raise Error(f"Unexpected chip response {value!r}. No mailbox write allowed.")
         return value
 
-    def command(self, op, argument=0):
+    def send_frame(self, frame, expected_size=None):
+        if len(frame) != 64:
+            raise Error(f"Expected 64-byte HVCI frame, got {len(frame)}.")
+        op = frame[1]
         self.identify()  # Apple's Mac driver repeats the ID test before each command.
-        frame = struct.pack("<BBH", 1, op, argument).ljust(64, b"\0")
         self.write(BOX, frame)
         reply = self.read(BOX)
         if len(reply) < 8:
@@ -500,10 +555,18 @@ class CS46:
             raise Error(summary)
         if self.usb.trace:
             warn(summary)
-        n = {0x09: 4, 0x0D: 20, 0x1B: 1, 0x33: 3}.get(op)
+        n = (
+            {0x09: 4, 0x0C: 4, 0x0D: 20, 0x1B: 1, 0x33: 3}.get(op)
+            if expected_size is None
+            else expected_size
+        )
         if n is not None and (size != n or len(reply) < 8 + n):
             raise Error(f"Invalid response length for {op:#04x}: {reply.hex(' ')}")
         return reply[8:]
+
+    def command(self, op, argument=0):
+        frame = struct.pack("<BBH", 1, op, argument).ljust(64, b"\0")
+        return self.send_frame(frame)
 
     def levels(self):
         if not self.cfg.volume_channels:
@@ -529,7 +592,67 @@ class CS46:
             except (OSError, Error) as exc:
                 warn(f"Optional volume range read failed: {exc}")
 
-    def execute(self, action):
+    def _execute_eq(self, action, eq_opts):
+        eq_dsp = eq_opts["eq_dsp"]
+        slot = eq_opts["slot"]
+        _, pair_idx, stages, _ = eq_dsp.SLOTS[slot]
+
+        if action == "disable-eq":
+            result = self.command(0x33)
+            if result[0] not in (0, 1):
+                raise Error("Ambiguous default flags. Not issuing 0x0C.")
+            ack = self.send_frame(DISABLE_EQ, expected_size=4)
+            note(f"Flat EQ request acknowledged ({ack[:4].hex(' ')}).")
+            return
+
+        if action == "eq-flat":
+            self.send_frame(eq_dsp.build_mode_frame(slot, 1), expected_size=4)
+            eq = self.command(0x0D)
+            if eq[pair_idx * 5] != 1:
+                raise Error(f"EQ readback mismatch on {slot}: mode={eq[pair_idx * 5]}, expected 1.")
+            note(f"Slot {slot}: set to flat EQ (mode 1).")
+            return
+
+        if action == "eq-preset":
+            preset = eq_opts["preset"]
+            self.send_frame(eq_dsp.build_preset_frame(slot, preset), expected_size=0)
+            self.send_frame(eq_dsp.build_mode_frame(slot, 2), expected_size=4)
+            eq = self.command(0x0D)
+            off = pair_idx * 5
+            active_mode = eq[off]
+            active_preset = int.from_bytes(eq[off + 1 : off + 5], "little")
+            if active_mode != 2 or active_preset != preset:
+                raise Error(
+                    f"EQ readback mismatch on {slot}: mode={active_mode}, preset={active_preset}."
+                )
+            note(f"Slot {slot}: activated built-in EQ preset {preset} (mode 2).")
+            return
+
+        specs = eq_opts["specs"]
+        words = eq_opts["words"]
+        preamp = eq_opts["preamp"]
+        rate = eq_opts["rate"]
+        peak = eq_dsp.max_gain_db(words, fs=rate)
+        if peak > 0.5:
+            warn(
+                f"Warning: peak EQ gain is {peak:+.2f} dB; consider --eq-preamp {-peak:.1f} "
+                "to avoid digital clipping."
+            )
+        for frame in eq_dsp.build_load_frames(slot, words):
+            self.send_frame(frame, expected_size=0)
+        self.send_frame(eq_dsp.build_mode_frame(slot, 4), expected_size=4)
+        eq = self.command(0x0D)
+        active_mode = eq[pair_idx * 5]
+        if active_mode != 4:
+            raise Error(f"EQ readback mismatch on {slot}: mode={active_mode}, expected 4.")
+        summary = ", ".join(spec.describe() for spec in specs) or "flat"
+        preamp_note = f", preamp {preamp:+g} dB" if preamp else ""
+        note(
+            f"Slot {slot}: loaded {len(specs)}/{stages} biquads @ {rate:g} Hz"
+            f"{preamp_note} (mode 4): {summary}."
+        )
+
+    def execute(self, action, eq_opts=None):
         if action in ("probe", "diag"):
             self.levels()
         note(f"CS46L06 ID {self.identify()!r}.")
@@ -544,6 +667,9 @@ class CS46:
         self.write(STATE, READY)
         if self.read(STATE) != READY:
             raise Error("Mailbox did not enter the expected state.")
+        if action in EQ_ACTIONS:
+            self._execute_eq(action, eq_opts)
+            return
         if action == "diag":
             try:
                 jack = self.command(0x1B)[0]
@@ -680,7 +806,7 @@ def operate(fd, opts):
             note("Reprobing audio only. No mailbox commands.")
         return
     with session(usb, original, target, opts.detach):
-        CS46(usb, target).execute(opts.action)
+        CS46(usb, target).execute(opts.action, eq_opts=getattr(opts, "_eq", None))
 
 
 def launch(opts):
@@ -689,12 +815,26 @@ def launch(opts):
     for name in ("config3", "detach", "trace"):
         if getattr(opts, name):
             argv.append("--" + name)
+    if opts.action in EQ_ACTIONS:
+        if opts.eq_slot != "48k":
+            argv += ["--eq-slot", opts.eq_slot]
+        if opts.eq_preset is not None:
+            argv += ["--eq-preset", str(opts.eq_preset)]
+        if opts.eq_preamp is not None:
+            argv += ["--eq-preamp", str(opts.eq_preamp)]
+        if opts.eq_rate is not None:
+            argv += ["--eq-rate", str(opts.eq_rate)]
+        if opts.eq_peq is not None:
+            argv += ["--eq-peq", *opts.eq_peq]
+        if opts.eq_file is not None:
+            argv += ["--eq-file", os.path.abspath(opts.eq_file)]
     if opts.termux:
         # termux-callback expands $TERMUX_CALLBACK by shell word splitting.
         # Supply only validated single words, with the numeric fd appended by the API.
-        if not all(re.fullmatch(r"[a-zA-Z0-9._/+-]+", arg) for arg in argv):
+        if not all(re.fullmatch(r"[a-zA-Z0-9._/+:,-]+", arg) for arg in argv):
             raise Error(
-                "For --termux use a simple path with no spaces, such as ~/cs46l06-control.py."
+                "For --termux use simple paths and filter specs with no spaces, "
+                "such as ~/cs46l06-control.py."
             )
         os.environ.pop("TERMUX_EXPORT_FD", None)
         os.environ.pop("TERMUX_USB_FD", None)
@@ -733,11 +873,26 @@ def main():
     )
     parser.add_argument(
         "action",
-        choices=["repair", "list", "probe", "diag", *SWITCH, "dfu-status", "dfu-exit", "tone"],
+        choices=[
+            "repair",
+            "list",
+            "probe",
+            "diag",
+            *SWITCH,
+            "eq-flat",
+            "disable-eq",
+            "eq-preset",
+            "eq-peq",
+            "eq-file",
+            "dfu-status",
+            "dfu-exit",
+            "tone",
+        ],
         nargs="?",
         default="list",
         help="repair audio bindings (--detach), list devices, probe ID (no MEM writes), "
         "diag (query mailbox), request EU mode, restore the factory flag, "
+        "program onboard DSP EQ (eq-flat/disable-eq/eq-preset/eq-peq/eq-file), "
         "inspect or exit 05ac:f01a DFU mode (dfu-status/dfu-exit), "
         "or generate a test WAV in the current directory",
     )
@@ -755,6 +910,44 @@ def main():
         help="try config 3, then restore (requires --detach, may also detach USB HID)",
     )
     parser.add_argument(
+        "--eq-slot",
+        choices=EQ_SLOTS,
+        default="48k",
+        help="target EQ slot for eq-flat/eq-preset/eq-peq/eq-file (default 48k)",
+    )
+    parser.add_argument(
+        "--eq-preset",
+        type=int,
+        choices=range(5),
+        metavar="0..4",
+        help="built-in ROM EQ preset ID (0-4) for eq-preset",
+    )
+    parser.add_argument(
+        "--eq-peq",
+        nargs="+",
+        metavar="SPEC",
+        help="custom biquad filter specs for eq-peq (e.g. pk:1000:-6:2 ls:105:+3.5:0.71)",
+    )
+    parser.add_argument(
+        "--eq-file",
+        metavar="FILE",
+        help="EqualizerAPO / AutoEq text preset file for eq-file",
+    )
+    parser.add_argument(
+        "--eq-preamp",
+        type=float,
+        default=None,
+        metavar="DB",
+        help="preamp gain in dB for eq-peq/eq-file (adds to Preamp: in eq-file)",
+    )
+    parser.add_argument(
+        "--eq-rate",
+        type=float,
+        default=None,
+        metavar="HZ",
+        help="internal DSP sample rate in Hz for eq-peq/eq-file (default 48800)",
+    )
+    parser.add_argument(
         "-v",
         "--trace",
         action="store_true",
@@ -769,10 +962,36 @@ def main():
             or opts.fd is not None
             or opts.config3
             or opts.detach
+            or opts.eq_slot != "48k"
+            or opts.eq_preset is not None
+            or opts.eq_peq is not None
+            or opts.eq_file is not None
+            or opts.eq_preamp is not None
+            or opts.eq_rate is not None
         ):
-            parser.error("Use tone alone, without device or root options.")
+            parser.error("Use tone alone, without device, EQ, or root options.")
         tone()
         return
+    if opts.eq_slot != "48k" and opts.action not in ("eq-flat", "eq-preset", "eq-peq", "eq-file"):
+        parser.error("--eq-slot requires eq-flat, eq-preset, eq-peq, or eq-file")
+    if opts.action == "eq-preset" and opts.eq_preset is None:
+        parser.error("eq-preset requires --eq-preset 0..4")
+    if opts.eq_preset is not None and opts.action != "eq-preset":
+        parser.error("--eq-preset requires the eq-preset action")
+    if opts.action == "eq-peq" and not opts.eq_peq:
+        parser.error("eq-peq requires --eq-peq SPEC ...")
+    if opts.eq_peq is not None and opts.action != "eq-peq":
+        parser.error("--eq-peq requires the eq-peq action")
+    if opts.action == "eq-file" and not opts.eq_file:
+        parser.error("eq-file requires --eq-file FILE")
+    if opts.eq_file is not None and opts.action != "eq-file":
+        parser.error("--eq-file requires the eq-file action")
+    if (opts.eq_preamp is not None or opts.eq_rate is not None) and opts.action not in (
+        "eq-peq",
+        "eq-file",
+    ):
+        parser.error("--eq-preamp and --eq-rate require eq-peq or eq-file")
+    opts._eq = _prepare_eq(opts)
     if opts.config3 and (not opts.detach or opts.action in ("list", *DFU_ACTIONS)):
         parser.error("--config3 requires --detach and an audio device action")
     if opts.su and (opts.termux or opts.fd is not None):
