@@ -34,6 +34,7 @@ HEADSET_ID = bytes.fromhex("01 09") + bytes(62)
 # AppleUSBAudio's DisableL06EQ sends an eight-byte payload at offset 8.
 DISABLE_EQ = bytes.fromhex("01 0c 00 00 00 00 08 00  00 01 00 01 00 01 00 00") + bytes(48)
 EQ_STATUS = bytes.fromhex("01 0d") + bytes(62)
+JACK_PRESENCE = bytes.fromhex("01 1b") + bytes(62)
 QUERY = bytes.fromhex("01 33") + bytes(62)
 GAIN = {
     "eu-off": bytes.fromhex("01 17 00 00") + bytes(60),
@@ -46,10 +47,12 @@ REPLY_SIZES = {
     HEADSET_ID: 4,
     DISABLE_EQ: 4,
     EQ_STATUS: 20,
+    JACK_PRESENCE: 1,
     QUERY: 3,
     GAIN["eu-off"]: 0,
     GAIN["eu-on"]: 0,
 }
+EQ_MODE_NAMES = {0: "default", 1: "flat", 2: "preset", 4: "custom"}
 HIDROOT = Path("/sys/bus/hid/devices")
 # linux/hidraw.h, asm-generic ioctl encoding (x86, ARM, arm64, etc.)
 HIDIOCGRAWINFO = 0x80084803
@@ -223,6 +226,19 @@ def transact(fd: int, request: bytes, seconds: float, verbose: bool) -> bytes:
     return frame[8 : 8 + reply.size]
 
 
+def format_eq_slot(name: str, slot: bytes) -> str:
+    mode = slot[0]
+    preset = int.from_bytes(slot[1:5], "little")
+    label = EQ_MODE_NAMES.get(mode, "unknown")
+    if mode == 2:
+        detail = f"preset {preset}"
+    elif preset:
+        detail = f"{label}, last preset {preset}"
+    else:
+        detail = label
+    return f"{name}={mode} ({detail})"
+
+
 def format_headset_id(data: bytes) -> str:
     headset = int.from_bytes(data, "little")
     # A headset with a detected microphone can still report zero.
@@ -254,6 +270,7 @@ def run(fd: int, mode: str, seconds: float, verbose: bool) -> None:
         ver_reply, _ = _exchange(fd, PROTOCOL_VERSION, seconds, verbose)
         dev_info = transact(fd, DEVICE_INFO, seconds, verbose)
         _, dfu_frame = _exchange(fd, DFU_IDS, seconds, verbose)
+        jack = transact(fd, JACK_PRESENCE, seconds, verbose)
         factory = transact(fd, QUERY, seconds, verbose)
         eq = transact(fd, EQ_STATUS, seconds, verbose)
         headset = transact(fd, HEADSET_ID, seconds, verbose)
@@ -264,14 +281,19 @@ def run(fd: int, mode: str, seconds: float, verbose: bool) -> None:
         bcd_note = (
             f", trailing bcdDevice {tail_bcd >> 8:02x}.{tail_bcd & 0xFF:02x}" if tail_bcd else ""
         )
+        jack_val = jack[0]
+        jack_state = {0: "unplugged", 1: "plugged"}.get(jack_val, "unknown")
         state = "ON" if factory[0] & 1 else "OFF"
+        slots = ", ".join(
+            format_eq_slot(name, eq[off : off + 5])
+            for name, off in (("EQ48Flat", 0), ("EQ192Flat", 5), ("EQMicFlat", 10), ("Slot4", 15))
+        )
         print(f"HVCI version (0x00): 0x{ver_reply.argument:04x}")
         print(f"Firmware version (0x07[32..35]): {fw}")
         print(f"DFU IDs (0x08): {dfu_vid:04x}:{dfu_pid:04x}{bcd_note}")
+        print(f"Jack (0x1B): {jack_state} (0x{jack_val:02x})")
         print(f"Factory EU mode (0x33): {state} ({factory.hex(' ')})")
-        print(
-            f"EQ status (0x0D): EQ48Flat={eq[0]}, EQ192Flat={eq[5]}, EQMicFlat={eq[10]}, Slot4={eq[15]}"
-        )
+        print(f"EQ status (0x0D): {slots}")
         print(format_headset_id(headset))
         return
     if mode == "headset-id":
@@ -280,8 +302,9 @@ def run(fd: int, mode: str, seconds: float, verbose: bool) -> None:
         return
     if mode == "eq-status":
         data = transact(fd, EQ_STATUS, seconds, verbose)
-        # Apple names the first three EQ slots. The fourth mode at offset 15
-        # has no known signal path. Report the raw values, which can include 2.
+        # Apple names the first three EQ slots; slot 4 at offset 15 has 3 custom
+        # biquads (15 words via 0x0B) vs 7 (35 words) and is likely sidetone.
+        # Modes are 0 (default), 1 (flat), 2 (preset via 0x0A), 4 (custom via 0x0B).
         print(f"EQ48Flat={data[0]}, EQ192Flat={data[5]}, EQMicFlat={data[10]}")
         return
     data = transact(fd, QUERY, seconds, verbose)
@@ -319,7 +342,7 @@ def main() -> int:
     parser.set_defaults(mode="listen")
     for name, help_text in [
         ("list", "list matching vendor HID nodes"),
-        ("info", "read HVCI version, firmware, DFU IDs, EU, EQ and headset status"),
+        ("info", "read HVCI version, firmware, DFU IDs, jack, EU, EQ and headset status"),
         ("query", "show factory EU mode (independent of current gain)"),
         ("headset-id", "read the iPHS headset ID (zero is possible with a headset attached)"),
         ("eq-status", "read the three flat EQ flags (experimental)"),

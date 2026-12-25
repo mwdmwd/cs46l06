@@ -219,8 +219,9 @@ class Config:
                         self.category = d[3]
                     elif self.protocol == 0x20 and n >= 6:
                         self.category = d[5]
-                # UAC2 FU2 playback controls. Only read channels advertising volume.
-                elif self.protocol == 0x20 and d[2:4] == b"\x06\x02" and n >= 18 and d[4] == 1:
+                # UAC2 FU2 playback controls (bSourceID 1 for TRS headphones, 8 for TRRS
+                # headset via sidetone Mixer Unit 8). Only read channels advertising volume.
+                elif self.protocol == 0x20 and d[2:4] == b"\x06\x02" and n >= 18 and d[4] in (1, 8):
                     self.volume_channels = [c for c in (1, 2) if d[5 + 4 * c] & 4]
         if len(self.classes) != raw[4]:
             raise Error("Inconsistent interface count.")
@@ -499,7 +500,7 @@ class CS46:
             raise Error(summary)
         if self.usb.trace:
             warn(summary)
-        n = {0x09: 4, 0x33: 3}.get(op)
+        n = {0x09: 4, 0x0D: 20, 0x1B: 1, 0x33: 3}.get(op)
         if n is not None and (size != n or len(reply) < 8 + n):
             raise Error(f"Invalid response length for {op:#04x}: {reply.hex(' ')}")
         return reply[8:]
@@ -544,6 +545,29 @@ class CS46:
         if self.read(STATE) != READY:
             raise Error("Mailbox did not enter the expected state.")
         if action == "diag":
+            try:
+                jack = self.command(0x1B)[0]
+                label = {0: "unplugged", 1: "plugged"}.get(jack, "unknown")
+                note(f"Jack presence (0x1B): {label} (0x{jack:02x}).")
+            except Error as exc:
+                warn(f"Optional jack query failed: {exc}")
+            try:
+                eq = self.command(0x0D)
+                modes = {0: "default", 1: "flat", 2: "preset", 4: "custom"}
+                parts = []
+                for name, off in (
+                    ("EQ48Flat", 0),
+                    ("EQ192Flat", 5),
+                    ("EQMicFlat", 10),
+                    ("Slot4", 15),
+                ):
+                    m = eq[off]
+                    pid = int.from_bytes(eq[off + 1 : off + 5], "little")
+                    tag = f"preset {pid}" if m == 2 else modes.get(m, "unknown")
+                    parts.append(f"{name}={m} ({tag})")
+                note("EQ status (0x0D): " + ", ".join(parts) + ".")
+            except Error as exc:
+                warn(f"Optional EQ query failed: {exc}")
             try:
                 result = self.command(0x09)
                 headset = int.from_bytes(result[:4], "little")

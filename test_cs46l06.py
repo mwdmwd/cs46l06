@@ -248,15 +248,22 @@ class CommandTests(unittest.TestCase):
         info_payload = bytes([0xAA] * 32) + bytes.fromhex("00 05 06 02 de ad be ef")
         dev_info = bytes.fromhex("02 07 00 00 01 00 28 00") + info_payload + bytes(16)
         dfu_ids = bytes.fromhex("02 08 00 00 01 00 08 00 ac 05 00 00 1a f0 00 00 50 26") + bytes(46)
+        jack = bytes.fromhex("02 1b 00 00 01 00 01 00 01") + bytes(55)
         eq = bytearray(bytes.fromhex("02 0d 00 00 01 00 14 00") + bytes(56))
-        eq[8], eq[13], eq[18], eq[23] = (1, 1, 1, 0)
-        output = self.command("info", ver, dev_info, dfu_ids, self.FACTORY, bytes(eq), self.HEADSET)
+        eq[8], eq[9] = (2, 3)  # Slot 0: mode 2, preset 3
+        eq[13] = 4  # Slot 1: mode 4 (custom)
+        eq[18] = 1  # Slot 2: mode 1 (flat)
+        eq[23] = 0  # Slot 3: mode 0 (default)
+        output = self.command(
+            "info", ver, dev_info, dfu_ids, jack, self.FACTORY, bytes(eq), self.HEADSET
+        )
         self.assertEqual(
             self.sent,
             [
                 cs46l06.PROTOCOL_VERSION,
                 cs46l06.DEVICE_INFO,
                 cs46l06.DFU_IDS,
+                cs46l06.JACK_PRESENCE,
                 cs46l06.QUERY,
                 cs46l06.EQ_STATUS,
                 cs46l06.HEADSET_ID,
@@ -265,10 +272,25 @@ class CommandTests(unittest.TestCase):
         self.assertIn("HVCI version (0x00): 0x0106", output)
         self.assertIn("Firmware version (0x07[32..35]): 2.6.5.0", output)
         self.assertIn("DFU IDs (0x08): 05ac:f01a, trailing bcdDevice 26.50", output)
+        self.assertIn("Jack (0x1B): plugged (0x01)", output)
         self.assertIn("Factory EU mode (0x33): ON (01 00 00)", output)
-        self.assertIn("EQ48Flat=1, EQ192Flat=1, EQMicFlat=1, Slot4=0", output)
+        self.assertIn(
+            "EQ48Flat=2 (preset 3), EQ192Flat=4 (custom), EQMicFlat=1 (flat), Slot4=0 (default)",
+            output,
+        )
         self.assertNotIn("aa aa", output)
         self.assertNotIn("deadbeef", output)
+
+    def test_uac2_trrs_fu2_volume_channels(self) -> None:
+        control = import_module("cs46l06-control")
+        # UAC2 config with FU2 sourced from Mixer Unit 8 (TRRS headset sidetone topology).
+        ac_if = bytes.fromhex("09 04 00 00 01 01 01 20 00")
+        ac_hdr = bytes.fromhex("09 24 01 00 02 04 20 00 00")
+        fu2_trrs = bytes.fromhex("12 24 06 02 08 03 00 00 00 0c 00 00 00 0c 00 00 00 00")
+        body = ac_if + ac_hdr + fu2_trrs
+        cfg_hdr = struct.pack("<BBHBBBBB", 9, 2, 9 + len(body), 1, 1, 0, 0xA0, 150)
+        cfg = control.Config(cfg_hdr + body)
+        self.assertEqual(cfg.volume_channels, [1, 2])
 
     def test_dfu_control_helpers(self) -> None:
         control = import_module("cs46l06-control")

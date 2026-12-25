@@ -39,18 +39,18 @@ On non-iPhone hosts, `usbaudiod` explicitly disables EU mode (`"Turning L06 EU m
 | `0x01` | Unknown | - | 4 bytes, `01 00 00 00` | Bench |
 | `0x02` | `HVCI_APP_DETACH_TO_DFU` | Argument `0x434C` (`'CL'`), no payload | Empty acknowledgment, then USB disconnect and re-enumeration as `05ac:f01a` | Apple + bench |
 | `0x03`-`0x05` | Unknown | - | One 32-bit little-endian value each, respectively `0x62`, `0x00`, `0x02` | Bench |
-| `0x06` | P-256 point | Argument 0, 1 or 2 | 0 gives the length (`41 00 00 00` = 65 bytes). 1 and 2 give 56 and 9 bytes, respectively. | Bench |
-| `0x07` | Device information (`--info`) | - | 40 bytes (static across USB power cycles). Offsets 32-35 contain `00 05 06 02`, matching `bcdDevice` `26.50` unpacked as `2.6.5.0` (reversed). | Apple + bench |
-| `0x08` | DFU identifiers (`--info`) | - | Two little-endian 32-bit values matching the DFU VID and PID (`0x05AC`, `0xF01A`). The next two bytes beyond the declared 8 are `50 26` (bcdDevice). | Bench |
+| `0x06` | P-256 public key | Argument 0, 1 or 2 | 0 gives the length (`41 00 00 00` = 65 bytes). 1 and 2 give 56 and 9 bytes, respectively. Static shared key across two A2155 units. | Bench |
+| `0x07` | Device/firmware info (`--info`) | - | 40 bytes (`10 × uint32` LE), identical across two A2155 units. Offsets 32-35 contain `00 05 06 02`, matching `bcdDevice` `26.50` (`2.6.5.0`, reversed). | Apple + bench |
+| `0x08` | DFU identifiers (`--info`) | - | Two little-endian 32-bit values matching the DFU VID and PID (`0x05AC`, `0xF01A`). Bytes 16-17 of the report contain `50 26` (`bcdDevice`) written past the declared reply length of 8. | Bench |
 | `0x09` | `--headset-id` | - | 32-bit little-endian iPHS ID. Can be zero with a headset attached if it is not an Apple headset. | Apple + bench |
-| `0x0A` | Prepare EQ mode 2 | One byte, `01`, `04` or `08` | Empty acknowledgment | Bench |
-| `0x0B` | EQ selector? | One byte, `01`, `02`, `04` or `08` | Empty acknowledgment | Guess |
-| `0x0C` | `--disable-eq` | Apple sends `00 01 00 01 00 01 00 00` | Four per-slot results, including on error | Apple + bench |
-| `0x0D` | `--eq-status` | - | 20 bytes. EQ modes at offsets 0, 5, 10 and 15 (48 kHz, 192 kHz, mic, unknown). | Bench |
+| `0x0A` | Stage EQ preset | `{ u16 slot, u32 preset_id }` (`slot` `01`/`04`/`08`, `preset_id` `0..4`) | Empty acknowledgment; arms mode `2` for that slot | Bench |
+| `0x0B` | Load custom EQ coefficients | `{ u16 slot, u8 offset, u8 count, u32 words[] }` (`slot` `01`/`02`/`04`/`08`, `count <= 13`) | Empty acknowledgment; arms mode `4` for that slot (`offset + count <= 35` on 48k/192k/Mic, `<= 15` on Slot 4) | Bench |
+| `0x0C` | `--disable-eq` / Select EQ mode | Four `[u8 b0, u8 mode]` pairs; Apple sends `00 01 00 01 00 01 00 00` | Four per-slot results, including on error. `mode` accepts `0` (preserve), `1` (flat), `2` (preset), `4` (custom). | Apple + bench |
+| `0x0D` | `--eq-status` | - | 20 bytes: four 5-byte slots `[u8 mode, u32 active_preset_id]` (48 kHz, 192 kHz, mic, slot 4). | Bench |
 | `0x17` | `--eu-off` / `--eu-on` | Argument 0 for full gain, 1 for −6 dB | Empty acknowledgment | Apple + bench |
 | `0x18` | Unknown | Argument 1, 2 or 3 | One byte, `00` for each selector | Bench |
 | `0x1A` | Unknown | Argument 2 | One byte, `01` | Bench |
-| `0x1B` | Unknown | - | One byte, `01` in both EU modes | Bench |
+| `0x1B` | Jack presence (`--info`) | - | One byte: `00` with jack empty, `01` with TRS load or TRRS headset | Bench |
 | `0x2D` | USB serial number | - | 32-bit little-endian length followed by 17 ASCII bytes, matching the USB serial. | Bench |
 | `0x33` | `--query` | - | Factory EU mode in bit 0 of byte 0. (`01 00 00`). | Apple + bench |
 
@@ -94,37 +94,60 @@ In the customary SEC 1 uncompressed form (`04 || X || Y`, 65 bytes):
 0433536d366fb3a144bc516eea930e9693de60cb5369fbd5a3cd08b142783fd717a157a4a3295b54cd8f26135c458563986631acbf89e90721a27576ad484a0a02
 ```
 
+**Cross-unit comparison (`0x07` and reply buffers).**
+Comparing two distinct A2155 units (different 17-character `0x2D` USB serial numbers, both `bcdDevice` `26.50`), every other read-only HVCI reply and all 673 bytes of USB descriptors were identical, including all 65 bytes of `0x06` and all 40 bytes of `0x07`.
+`0x07` is therefore model/firmware metadata (ten little-endian `uint32` words) rather than per-device unique data:
+
+```text
+9e 5b 81 e4  cc 0b 00 00  cf 11 00 00  01 00 00 00  09 00 00 00
+02 00 00 00  00 00 00 00  00 00 00 00  00 05 06 02  42 08 41 a6
+```
+
+Words `3` (`1`), `5` (`2`), and `6` (`0`) match `0x01`, `0x05`, and `0x04`, and word `8` (`00 05 06 02`) contains firmware version `2.6.5.0`; the remaining words (`0xe4815b9e`, `3020`, `4559`, `9`, `0xa6410842`) are unidentified.
+
+The firmware explicitly zeroes its 64-byte reply buffer before every reply: issuing a 56-byte `0x06(1)` read immediately before short reads (`0x01`, `0x33`) or error replies (`-1`, `-2`, `-3`) leaves all trailing bytes zero.
+The trailing `50 26` (`bcdDevice`) at report offsets `16..17` in `0x08` is therefore written by the `0x08` handler itself past its declared reply length of 8 bytes.
+
+**HID framing, UAC MEM, and USB configurations.**
+The HID report descriptor (42 bytes) declares only Output Report ID 1 (63 bytes) and Input Report ID 2 (63 bytes), with no Feature reports.
+On Linux hidraw, both `HIDIOCSFEATURE` (4, 8, or 64 bytes) and short 4-byte Output writes execute HVCI commands and queue replies on Interrupt IN Report 2, matching `UARPUpdaterServiceDFU`'s 4-byte Feature `SET_REPORT`.
+`HIDIOCGFEATURE` for Report ID 2 returns a hardcoded stub string `03 "Get Report\0"`.
+
+Over UAC `AudioControl` MEM (`cs46l06-control.py`), unlocking `'UL'` with `HMEMUNLK` only enables the `'HC'` mailbox transport itself (writing `HMEMLOCK` does not re-lock it); all `-2` opcodes (`0x16`, `0x19`, `0x2A`, `0x2C`, `0x30`-`0x32`) remained `-2`, and `0x26` remained `-3`.
+Read-only HVCI replies (`0x00`-`0x05`, `0x09`, `0x0D`, `0x18`, `0x1A`, `0x1B`, `0x33`) were identical across all three USB configurations: Config 1 (UAC 2.0, FU2 playback gain `−60` to `0 dB` in `0.5 dB` steps), Config 2 (UAC 3.0 BADD), and Config 3 (UAC 3.0 Full).
+
+**Jack states and USB topologies.**
+Across unplugged, stereo TRS load, and Samsung CTIA TRRS headset states, `0x1B` was the only HVCI opcode that changed (`00` unplugged, `01` with either TRS or TRRS; `0x09` remained zero for the non-Apple TRRS headset):
+
+- **Unplugged (`0x1B = 00`):** all three configurations collapse to 1 interface (`100 mA`, vendor HVCI HID on `EP 0x86` only, no audio or Consumer Control).
+- **Stereo TRS (`0x1B = 01`):** 4 interfaces (`300 mA`, stereo 16/24-bit 48 kHz playback OUT on `EP 0x02`, Config 2 BADD subclass `0x21` Stereo Headphones, plus Consumer Control and HVCI HID).
+- **TRRS headset (`0x1B = 01`):** 5 interfaces (`300 mA`, adds mono 16/24-bit 48 kHz capture IN on `EP 0x83`, Config 2 BADD subclass `0x24` Headset).
+  Both UAC2 and UAC3 Full also expose a hardware **sidetone** mixer path (`Mic Input Terminal 4 -> FU 7 -> Mixer Unit 8 -> FU 2 -> Output Terminal 3`), exposed by ALSA as `Sidetone Mixing`.
+
 ### EQ slots
 
-`0x0C` takes four byte pairs.
-In each slot, `00 00` preserved the mode and `00 01` selected mode 1.
-Apple requests flat EQ on the first three slots.
-`--eq-status` prints those three.
-Use `-v` for the fourth.
-Cycling USB power cleared all four modes.
-We measured less than 0.03 dB change after Apple’s request across 71 tones from 20 Hz to 20 kHz at 48 kHz into nominal 33 Ω loads.
+Four HVCI opcodes (`0x0A`-`0x0D`) control a 4-slot DSP EQ engine.
+Cycling USB power clears all four modes to `0`.
+On `0x0C`, Apple requests flat EQ on the first three slots (`00 01 00 01 00 01 00 00`); less than 0.03 dB change after that request was measured across 71 tones from 20 Hz to 20 kHz at 48 kHz into nominal 33 Ω loads.
 
-| Slot | Selector | `0x0C` payload offsets | `0x0D` mode offset | `00 02` after selector tests | `00 03` |
+| Slot | `0x0A`/`0x0B` selector | `0x0C` pair offsets | `0x0D` 5-byte slot offset | `0x0A` presets (mode `2`) | `0x0B` max words (mode `4`) |
 |---|---|---|---|---|---|
-| 48 kHz | `01` | 0-1 | 0 | Accepted | Rejected |
-| 192 kHz | `02` | 2-3 | 5 | Rejected | Rejected |
-| Mic | `04` | 4-5 | 10 | Accepted | Rejected |
-| Unknown | `08` | 6-7 | 15 | Accepted | Rejected |
+| 48 kHz | `0x0001` | 0-1 | 0 | `0..4` | 35 (7 × 5) |
+| 192 kHz | `0x0002` | 2-3 | 5 | None (rejected) | 35 (7 × 5) |
+| Mic | `0x0004` | 4-5 | 10 | `0..4` | 35 (7 × 5) |
+| Slot 4 (sidetone?) | `0x0008` | 6-7 | 15 | `0..4` | 15 (3 × 5) |
 
-After a USB power cycle the three named slots each rejected `00 02`.
-Sending `0x0A` with payload `01` left the 48 kHz readback at 0.
-A subsequent `0x0C` with `00 02` in the first pair changed it to 2.
-On the mic slot, `0x0B` with payload `04` alone did not enable mode 2.
-Sending `0x0A` with `04` did.
-For 192 kHz, `0x0A` rejected `02` and `0x0B` accepted it.
-Mode 2 remained unavailable.
-The fourth slot's selector is inferred from the first sweep.
-
-Requesting `00 02` in all four slots returned status `-3` and payload `01 00 01 01`.
-All four modes stayed at 1.
-Read `0x0D` to check what took effect.
-We still measured a 1 kHz output in mode 2.
-Its purpose remains unknown.
+- **`0x0A` (Stage built-in preset):** 6-byte payload `{ u16 slot, u32 preset_id }` (bytes `6..` and request `arg`/`length` ignored).
+  Accepts `preset_id` `0..4` on slots `0x01`, `0x04`, and `0x08` (rejects `0x02` = 192 kHz).
+  Calling `0x0A` arms mode `2` for that slot without changing `0x0D`; committing mode `2` via `0x0C` updates `0x0D` bytes `+1..+4` of that 5-byte slot to the active little-endian `preset_id`.
+- **`0x0B` (Load custom RAM coefficients):** payload `{ u16 slot, u8 start_word, u8 count, u32 words[count] }` (`arg` and header `length` ignored).
+  Accepts all four slots, `count <= 13` per report (`4 + 13 × 4 = 56` bytes, fitting one 64-byte HVCI report), arbitrary 32-bit word values, and exact bounds `start_word + count <= 35` (7 biquads × 5) for 48 kHz, 192 kHz, and Mic, and `<= 15` (3 biquads × 5) for Slot 4.
+  On a fresh boot, mode `4` is rejected by `0x0C` on all slots; even a single `0x0B` call (including `count = 0`) arms mode `4` for that slot, including 192 kHz.
+- **`0x0C` (Select EQ mode):** four `[u8 b0, u8 mode]` pairs (`b0` accepts all `0..255`).
+  `mode` accepts only powers of two: `0` (preserve), `1` (flat), `2` (built-in preset from `0x0A`), and `4` (custom RAM from `0x0B`).
+  Requesting an unarmed or invalid mode returns status `-3` with four per-slot result bytes (`01` ok, `00` rejected) and leaves all four modes unchanged.
+  Read `0x0D` to check what took effect.
+- **Acoustic status:** We verified a 1 kHz output still plays in mode `2` (`preset 0`), and Slot 4's 3-biquad capacity aligns with the hardware sidetone mixer path exposed in TRRS mode, but the frequency response of `0x0A` presets `0..4` and the fixed-point coefficient format of `0x0B` / mode `4` have not yet been measured acoustically.
 
 ### USB playback rates
 
