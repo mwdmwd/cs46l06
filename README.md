@@ -1,20 +1,36 @@
 # CS46L06
 
-`cs46l06.py` controls the Apple USB-C headphone adapter via Linux hidraw.
-Tested on the A2155 (`05ac:110a`, bcdDevice `26.50`).
-Running `./cs46l06.py` interactively on a TTY (or with `--tui`) launches a Textual TUI (`cs46l06_tui.py`, optional dependency listed in `requirements.txt`) with an interactive Unicode Braille frequency-response plot (drag numbered band handles directly on the curve, double/middle/Ctrl-click to spawn bands, right-click to toggle, scroll wheel for Q), 7-band (or 3-band on `slot4`) parametric EQ editor, EqualizerAPO load/save, built-in ROM presets `0..4`, and EU volume limit (`0x17`) switching.
-All non-interactive CLI flags stay pure Python standard library: use `--list` to find the vendor interface, `--info` for a read-only status summary, `--eq-peq` / `--eq-file` / `--eq-preset` to program the onboard 7-band DSP EQ, `--listen` to passively monitor input reports, and `-v` to show full reports and decoded reply headers.
-`cs46l06-control.py` speaks the same mailbox over Linux `usbfs` / UAC `AudioControl` MEM transfers and adds `dfu-status` / `dfu-exit` helpers for `05ac:f01a`.
-Lower playback volume before switching to full gain.
+> TL;DR: to disable EU mode, run `./cs46l06.py --eu-off`, or send `01 17 00 00 00 00 ...` (64 bytes in total) to the adapter's `hidraw` device (`01 17 01 00 ...` restores EU mode).
+
+Tools and protocol documentation for the Apple USB-C to 3.5 mm Headphone Jack Adapter (Cirrus Logic CS46L06, USB `05ac:110a`, tested on EU A2155 units with `bcdDevice` `26.50`).
+
+- **[cs46l06.py](cs46l06.py)**: GNU/Linux `hidraw` controller (pure Python stdlib for all CLI flags) with an interactive Textual TUI ([cs46l06_tui.py](cs46l06_tui.py), optional `textual` dependency).
+- **[cs46l06-control.py](cs46l06-control.py)**: Android/Termux and GNU/Linux `usbfs` controller speaking the same HVCI mailbox over UAC2/3 `AudioControl` MEM transfers, plus `repair`, `dfu-status`, and `dfu-exit` helpers for `05ac:f01a`.
+- **[cs46l06_eq.py](cs46l06_eq.py)**: Q2.30 hardware biquad encoder and EqualizerAPO / AutoEq parser shared by both tools.
+
+## Quick start
+
+> Lower playback volume before disabling EU mode (`+6 dB` immediately).
+> Runtime EU gain (`0x17`) and hardware EQ (`0x0A`-`0x0D`) are stored in RAM and reset to factory defaults on USB power loss.
+> Both USB hardware volume (`FU2`) and EU mode (`0x17`) sit **after** the EQ in the DSP chain, so always use `--eq-preamp` (or Auto-Preamp in the TUI) when boosting above `0 dB` to prevent digital clipping.
+
+### GNU/Linux (`hidraw`)
 
 ```sh
-# Launch the interactive Textual EQ & EU-mode TUI (default on a TTY)
+# Interactive EQ & EU-mode TUI (default on a TTY; requires textual)
 ./cs46l06.py
 
-# Load an inline 3-band hardware PEQ (mode 4, volatile until USB unplug)
+# Disable / restore EU volume limit (-6 dB factory setting on A2155)
+./cs46l06.py --eu-off
+./cs46l06.py --eu-on
+
+# Read-only status summary (firmware, jack, EU default, EQ, iPHS)
+./cs46l06.py --info
+
+# Load an inline 3-band hardware PEQ (mode 4, up to 7 biquads on 48k/192k/mic, 3 on slot4)
 ./cs46l06.py --eq-preamp -4.0 --eq-peq ls:105:+3.5:0.71 pk:3000:-4.0:2.0 hs:10000:-2.0:0.71
 
-# Load an EqualizerAPO / AutoEq preset file (up to 7 biquads on 48k/192k/mic, 3 on slot4)
+# Load an EqualizerAPO / AutoEq preset file
 ./cs46l06.py --eq-file headphone-autoeq.txt
 
 # Select built-in ROM preset 0..4 (mode 2) or restore flat EQ (mode 1)
@@ -22,12 +38,44 @@ Lower playback volume before switching to full gain.
 ./cs46l06.py --disable-eq
 ```
 
-## HVCI commands
+**Interactive TUI controls:**
+Drag numbered band handles (`1`-`7`) directly on the frequency-response plot to adjust frequency and gain (`Shift` for `0.1 dB` fine steps).
+Double-, middle-, or `Ctrl`-click open space to spawn a new `PK` band, right-click to toggle ON/OFF (`Shift`+right-click for filter type), and use the scroll wheel to adjust `Q` (`Shift`+scroll for fine gain).
+Press `F1` or `?` for the full keyboard cheat sheet, `a` for Auto-Preamp, `l` for Live Apply, `F2` to upload, `F3`/`F4` to load/save EqualizerAPO files, `F8`/`e` for EU mode, and `Ctrl+P` to switch Textual themes.
 
-Apple's newer macOS userspace USB audio daemon (`usbaudiod 750.4`, `AUASDCore/CS46L06Interface.swift`, macOS 15.6.1 `24G90`) and DFU updater (`UARPUpdaterServiceDFU 1207.140.2`, `AppleAccessoryManager`) identify this 64-byte mailbox protocol as **HVCI** (`C46L06HVCICommandResponse`, `HVCI_APP_DETACH_TO_DFU`), presumably standing for **HID Vendor Command Interface**.
+**Non-root GNU/Linux permissions (`udev`):**
+Add a rule such as `/etc/udev/rules.d/99-cs46l06.rules` and replug the adapter (or run `sudo udevadm control --reload-rules && sudo udevadm trigger`):
+
+```udev
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="05ac", ATTRS{idProduct}=="110a", TAG+="uaccess"
+```
+
+### Android / Termux (`usbfs` / UAC MEM)
+
+Keep `cs46l06-control.py` (and `cs46l06_eq.py` if using EQ commands) in your Termux home directory.
+Stop playback before running `--detach`:
+
+```sh
+python cs46l06-control.py --su list
+python cs46l06-control.py --su --detach diag
+python cs46l06-control.py --su --detach eu-off
+python cs46l06-control.py --su --detach eq-peq --eq-preamp -4 --eq-peq ls:105:+3.5:0.71 pk:3000:-4:2
+python cs46l06-control.py --su --detach eq-file --eq-file headphone-autoeq.txt
+python cs46l06-control.py --su --detach eq-preset --eq-preset 4
+python cs46l06-control.py --su --detach eq-flat
+```
+
+Without root, Android USB permission grants should also work via `termux-usb -l` and `--termux /dev/bus/usb/BBB/DDD`, but this was not tested.
+On GNU/Linux, `cs46l06-control.py --detach` works over `usbfs` identically (oscilloscope-verified on A2155 for `eq-flat`, `eq-peq`, `eq-file`, and `eq-preset`).
+
+---
+
+## HVCI protocol reference
+
+Apple's macOS userspace USB audio daemon (`usbaudiod 750.4`, `AUASDCore/CS46L06Interface.swift`, macOS 15.6.1 `24G90`) and DFU updater (`UARPUpdaterServiceDFU 1207.140.2`, `AppleAccessoryManager`) identify this 64-byte mailbox protocol as **HVCI** (`C46L06HVCICommandResponse`, `HVCI_APP_DETACH_TO_DFU`), presumably standing for **HID Vendor Command Interface**.
 The same frames can be sent either over vendor HID (Usage Page `0xFF00`, Usage `1`) or over UAC2/3 `AudioControl` MEM requests (`0x4944` `'ID'` → `EJVTDMDG`, `0x554C` `'UL'` → `HMEMLOCK`/`HMEMUNLK`, `0x4843` `'HC'`).
 
-Each 64-byte report contains a report ID (`01` out, `02` in), a one-byte opcode and three little-endian 16-bit fields for argument, status and payload length.
+Each 64-byte report contains a report ID (`01` out, `02` in), a one-byte opcode, and three little-endian 16-bit fields for argument, status, and payload length.
 Payloads start at byte 8.
 Replies echo the opcode and (usually) the argument.
 
@@ -73,7 +121,8 @@ In the same iOS 27.3.1 kernelcache, `AppleMikeyBusAudio` (`AppleCS46L0xDevice`, 
 
 Replies to `0x00`, `0x01`, `0x03`-`0x08`, `0x1B`, and `0x2D` were identical at idle and during playback in both EU modes.
 
-**DFU and OTP updates (`UARPUpdaterServiceDFU`).**
+### DFU and OTP updates (`UARPUpdaterServiceDFU`)
+
 In macOS 15.6.1 (`24G90`), `UARPUpdaterServiceDFU` (`1207.140.2`) handles firmware updates for `A2049` / `A2049-DFU` (USB-C to 3.5 mm adapter) and `A3046` / `A3046-DFU` (USB-C EarPods), plus `-SIM`/`-DFUSIM` simulator variants.
 Its `-[USBDFUUpdater hvciAppDetachToDfuCmd]` method logs `HVCI_APP_DETACH_TO_DFU`, matches the vendor HID (`DeviceUsagePage = 0xFF00`, `DeviceUsage = 1`), and sends the four bytes `01 02 4C 43` via `IOHIDDeviceSetReport(kIOHIDReportTypeFeature, reportID=1, length=4)`.
 The argument `0x434C` spells `'CL'` in ASCII when read high byte first (wire bytes `4C 43`), which presumably stands for Cirrus Logic.
@@ -100,12 +149,14 @@ Both a direct [DFU_UPLOAD](https://www.usb.org/sites/default/files/DFU_1.1.pdf#p
 A 64-byte request stalled with `errSTALLEDPKT`, and `DFU_CLRSTATUS` restored `dfuIDLE`.
 This shows the bootloader validates `wLength` against `wTransferSize` (4096) before returning an empty transfer, yielding no firmware image.
 
-**`0x06` pages.**
+### Static `0x06` key, cross-unit comparison, and USB topologies
+
+**`0x06` P-256 public key.**
 Concatenating page 1 then page 2 produces a valid [uncompressed point](https://www.rfc-editor.org/rfc/rfc5480.html#section-2.2) starting with `04`.
 The same point appears before and after a USB-C power cycle and on a second A2155, so it is a static shared key rather than an ephemeral or per-device key.
 Its purpose is unknown: possibly authenticating factory/provisioning commands (maybe through opcode `0x26`?).
 
-In the customary SEC 1 uncompressed form (`04 || X || Y`, 65 bytes):
+In customary SEC 1 uncompressed form (`04 || X || Y`, 65 bytes):
 
 ```text
 0433536d366fb3a144bc516eea930e9693de60cb5369fbd5a3cd08b142783fd717a157a4a3295b54cd8f26135c458563986631acbf89e90721a27576ad484a0a02
@@ -141,7 +192,7 @@ Across unplugged, stereo TRS load, and Samsung CTIA TRRS headset states, `0x1B` 
 - **TRRS headset (`0x1B = 01`):** 5 interfaces (`300 mA`, adds mono 16/24-bit 48 kHz capture IN on `EP 0x83`, Config 2 BADD subclass `0x24` Headset).
   Both UAC2 and UAC3 Full also expose a hardware **sidetone** mixer path (`Mic Input Terminal 4 -> FU 7 -> Mixer Unit 8 -> FU 2 -> Output Terminal 3`), exposed by ALSA as `Sidetone Mixing`.
 
-### EQ slots
+## Onboard DSP EQ
 
 Four HVCI opcodes (`0x0A`-`0x0D`) control a 4-slot DSP EQ engine.
 Cycling USB power clears all four modes to `0`.
@@ -165,7 +216,7 @@ On `0x0C`, Apple requests flat EQ on the first three slots (`00 01 00 01 00 01 0
   Requesting an unarmed or invalid mode returns status `-3` with four per-slot result bytes (`01` ok, `00` rejected) and leaves all four modes unchanged.
   Read `0x0D` to check what took effect.
 
-#### Oscilloscope verification (`0x0A` presets & `0x0B` hardware PEQ)
+### Oscilloscope verification (`0x0A` presets & `0x0B` hardware PEQ)
 
 Measured into a stereo test load on a 12-bit oscilloscope (1 MSa/s raw captures, synchronous DFT across 40 Hz-20 kHz, symmetric on both L and R):
 
@@ -183,8 +234,8 @@ Measured into a stereo test load on a 12-bit oscilloscope (1 MSa/s raw captures,
 - **Internal DSP clock (`fs_dsp`) & on-chip ASRC:** while a 10,000 Hz tone played at 10,000 Hz exactly, sweeping the exact zero of `H(z) = 0.5*(1 + z^-2)` (which lies at `fs_dsp / 4`) revealed that the internal biquad clock runs slightly above 48 kHz and varies per unit:
   - Unit A: `-64.5 dB` notch at `12,245 Hz` → **`fs_dsp ≈ 48,980 Hz`** (`+2.04%`).
   - Unit B: `-46.4 dB` notch around `12,165 Hz` → **`fs_dsp ≈ 48,660 Hz`** (`+1.38%`).
-    The ~320 Hz (`0.65%`) unit-to-unit difference confirms a crystal-less free-running internal oscillator bridged to the synchronous 48 kHz USB stream by an on-chip ASRC.
-    On Unit A (17 tones, 200 Hz-20 kHz):
+  The ~320 Hz (`0.65%`) unit-to-unit difference confirms a crystal-less free-running internal oscillator bridged to the synchronous 48 kHz USB stream by an on-chip ASRC.
+  On Unit A (17 tones, 200 Hz-20 kHz):
   - Single `-12.0 dB` RBJ peak @ `1000 Hz`, `Q = 2.0`: `0.179 dB` RMS error when designed for `48,000 Hz`, dropping to **`0.030 dB` RMS** (`0.055 dB` max; `-12.011 dB` @ 1 kHz) when designed for `48,980 Hz`.
   - 3-stage cascade (`+4 dB` low-shelf @ 300 Hz, `-10 dB` peak @ 1500 Hz `Q = 3`, `-6 dB` high-shelf @ 4 kHz): `0.121 dB` RMS at `48,000 Hz`, dropping to **`0.0235 dB` RMS** (`0.056 dB` max) at `48,980 Hz`.
 - **Signal chain & headroom:** measured at 1 kHz (`−1.0 dBFS` input) on Unit A:
@@ -217,11 +268,11 @@ Of the six rates tested through ALSA in configuration 2, the hardware accepted 4
 These results and the live USB descriptors stayed the same throughout the selector tests.
 This makes Apple's `EQ192Flat` name even more mysterious.
 
-## Argument checks
+## Opcode sweep and argument checks
 
 With no payload, arguments 1-4 gave the same data as argument 0 for `0x01`, `0x03`-`0x05`, `0x07`-`0x09`, and `0x0D`: each echoed the argument.
 `0x00` always replied with `0x0106` for these inputs.
-`0x1B`, `0x2D` and `0x33` returned `-3` for arguments 1-4, as did `0x06` for 3 and 4.
+`0x1B`, `0x2D`, and `0x33` returned `-3` for arguments 1-4, as did `0x06` for 3 and 4.
 
 The 13 opcodes below returned `-3` or `-2` at argument 0 both at idle and during playback.
 All requests in this table had no payload.
@@ -241,8 +292,8 @@ Negative values are statuses with no data.
 - The EU setter `0x17` returned `-3` for argument 2, leaving the measured gain unchanged.
 - `0x19` and `0x2A` returned `-2` on the same selectors that succeeded for `0x18` and `0x1A`, respectively.
   The pattern held for 31 different payloads per selector.
-  Neither success payload changed with playback, EU mode, hardware mute or flat EQ flags.
-- With argument 0, we tried every one-byte payload on `0x02`, `0x0A`, `0x0B` and `0x26`.
+  Neither success payload changed with playback, EU mode, hardware mute, or flat EQ flags.
+- With argument 0, we tried every one-byte payload on `0x02`, `0x0A`, `0x0B`, and `0x26`.
   Only `0x0A` and `0x0B` succeeded, for the values listed above.
   Both accepted `01 00` and rejected `00 01` and `01 01`.
 - `0x02` and `0x26` returned `-3` for all 31 payloads tried with each of 15 arguments.
@@ -257,22 +308,27 @@ Negative values are statuses with no data.
   - `0x0C` returned `1` (`01 01 01 01`) across all 65,536 empty-payload arguments because the zero-padded 64-byte frame places `00 00` ("preserve mode") in all four slots without enforcing `length == 8`.
 
 The remaining 228 opcodes returned `-1` with argument 0 and no payload.
-They span `0x0E`-`0x15`, `0x1C`-`0x25`, `0x27`-`0x29`, `0x2B`, `0x2E`-`0x2F` and `0x34`-`0xFF`.
+They span `0x0E`-`0x15`, `0x1C`-`0x25`, `0x27`-`0x29`, `0x2B`, `0x2E`-`0x2F`, and `0x34`-`0xFF`.
 All 228 still returned `-1` with payload `00` at arguments 0 and 1, and with payload `01 00 00 00` at argument 0.
 
-### USB serial number
+### Locked write tests (`0x2C` serial & `0x32` factory EU mode)
 
-We tested `0x2C` as a possible serial setter with argument 0 and the `0x2D` reply format (4-byte length and 17 ASCII bytes).
-Advancing the final letter by one returned `-2`, as did sending the original serial or no data.
-Two immediate `0x2D` reads still gave the original serial.
-After a USB power cycle, both the USB descriptor and `0x2D` matched the original.
-No restore write was needed.
+- **USB serial (`0x2C`):** tested as a possible serial setter with argument 0 and the `0x2D` reply format (4-byte length and 17 ASCII bytes).
+  Advancing the final letter by one returned `-2`, as did sending the original serial or no data.
+  Both the USB descriptor and `0x2D` stayed unchanged across a power cycle.
+- **Factory EU mode (`0x32`):** both `0x32` and `0x33` returned `-3` for arguments 1-4.
+  At argument 0, `0x32` returned `-2` with no data, the original three-byte profile, `1` as a 1-, 2-, or 4-byte little-endian integer, and the profile with the EU bit cleared (`00 00 00`).
+  The factory profile stayed `01 00 00` across a power cycle (`--eu-off` still raised output by ~6 dB).
 
-### Factory EU mode
+## Development & license
 
-Both `0x32` and `0x33` returned `-3` for arguments 1-4.
-At argument 0, `0x32` returned `-2` with no data, the original three-byte profile, the value 1 as a 1-, 2- or 4-byte little-endian integer, and the profile with the EU bit cleared (`00 00 00`).
-The profile remained `01 00 00` after a USB power cycle.
-Startup gain was still EU ON.
-As a control, `--eu-off` then raised the 1 kHz output by about 6 dB on both channels.
-The purpose of `0x32` remains unknown.
+```sh
+make format   # ruff format --line-length 100
+make check    # ruff check . && python3 -m unittest -v test_cs46l06.py
+```
+
+Licensed under the **GNU Affero General Public License v3.0 or later** ([LICENSE](LICENSE)).
+
+## Dedication
+
+May the person at Apple who came up with the idea of removing the 3.5 mm jack from the iPhone, starting the industry-wide snowball, be condemned to a lifetime of stepping on Legos.

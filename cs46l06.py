@@ -5,11 +5,8 @@ Tested on A2155 (05ac:110a, bcdDevice 26.50) from a cold plug.
 
 The adapter exposes a 64-byte HVCI (HID Vendor Command Interface?) mailbox
 over vendor HID. It reports its factory default (0x33), while the runtime
-setting (0x17) resets on power loss. Lower the playback volume before
-disabling EU mode.
-
-The experimental --disable-eq requests flat EQ. Cycling USB power cleared
-the flags reported by --eq-status on the tested A2155.
+setting (0x17) and hardware EQ state (0x0A-0x0D) reset on USB power loss.
+Lower the playback volume before disabling EU mode.
 """
 
 import argparse
@@ -432,8 +429,8 @@ def main() -> int:
         ("info", "read HVCI version, firmware, DFU IDs, jack, EU, EQ and headset status"),
         ("query", "show factory EU mode (independent of current gain)"),
         ("headset-id", "read the iPHS headset ID (zero is possible with a headset attached)"),
-        ("eq-status", "read the three flat EQ flags (experimental)"),
-        ("disable-eq", "request flat EQ for playback and microphone (experimental)"),
+        ("eq-status", "read active EQ modes for 48k, 192k, and mic"),
+        ("disable-eq", "request flat EQ for playback and microphone (0x0C mode 1)"),
         ("eu-off", "disable EU mode for this session (+6 dB)"),
         ("eu-on", "restore factory gain on the A2155"),
         ("listen", "listen passively for input reports (default when non-interactive)"),
