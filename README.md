@@ -85,7 +85,14 @@ This shows the bootloader validates `wLength` against `wTransferSize` (4096) bef
 
 **`0x06` pages.**
 Concatenating page 1 then page 2 produces a valid [uncompressed point](https://www.rfc-editor.org/rfc/rfc5480.html#section-2.2) starting with `04`.
-Its purpose is unknown.
+The same point appears before and after a USB-C power cycle and on a second A2155, so it is a static shared key rather than an ephemeral or per-device key.
+Its purpose is unknown: possibly authenticating factory/provisioning commands (maybe through opcode `0x26`?).
+
+In the customary SEC 1 uncompressed form (`04 || X || Y`, 65 bytes):
+
+```text
+0433536d366fb3a144bc516eea930e9693de60cb5369fbd5a3cd08b142783fd717a157a4a3295b54cd8f26135c458563986631acbf89e90721a27576ad484a0a02
+```
 
 ### EQ slots
 
