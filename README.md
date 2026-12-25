@@ -42,8 +42,9 @@ The error meanings are inferred from the A2155's replies.
 Of all 256 opcodes, 20 returned success with the requests below.
 A dash denotes a zero argument and no payload.
 The Apple commands and EQ names come from [AppleUSBAudio 640.12](https://github.com/dortania/PatcherSupportPkg/blob/9c788bb8b46702bec3ac0f5d9078dfabf0364c04/Universal-Binaries/14.5/System/Library/Extensions/AppleUSBAudio.kext/Contents/MacOS/AppleUSBAudio), `usbaudiod 750.4`, and `UARPUpdaterServiceDFU 1207.140.2` (macOS 15.6.1 `24G90`).
-Across all shipping macOS host binaries inspected (`AppleUSBAudio`, `usbaudiod`, `UARPUpdaterServiceDFU`, `accessoryupdaterd`, and the remaining `MobileAccessoryUpdater` XPC services), only five HVCI opcodes are used: `0x02`, `0x09`, `0x0C`, `0x17`, and `0x33`.
+Across all shipping macOS and iOS host binaries inspected (`AppleUSBAudio` 640.12 on macOS 14.5 and 910.2 in the iOS 27.3.1 `24C101` `iPhone16,1` kernelcache, `usbaudiod` on macOS 15.6.1 `24G90` and iOS 27.3.1, `UARPUpdaterServiceDFU` on macOS 15.6.1 and iOS 26.1 `23B85`, `accessoryupdaterd`, the remaining `MobileAccessoryUpdater` XPC services, and iOS 27.3.1 audio HAL plugins), only five HVCI opcodes are used: `0x02`, `0x09`, `0x0C`, `0x17`, and `0x33` (and zero references to the static `0x06` P-256 key bytes or the remaining opcodes appear in any of them, including the full 72 MB iOS 27.3.1 kernelcache).
 On non-iPhone hosts, `usbaudiod` explicitly disables EU mode (`"Turning L06 EU mode off because this is not an iPhone"`) while leaving it enabled on iPhone.
+In the same iOS 27.3.1 kernelcache, `AppleMikeyBusAudio` (`AppleCS46L0xDevice`, covering the MikeyBus siblings `CS46L04`/`CS46L05`/`CS46L07`) logs `UL ASRC` and `DL ASRC` status alongside `EqCfg`, `MaxNumberFilters`, `MinCoefficientValue`/`MaxCoefficientValue`, and `EU_Compliant`, corroborating the internal ASRC and biquad EQ architecture measured below.
 
 | Opcode | Function | Request | Observed reply | Evidence |
 |---|---|---|---|---|
@@ -182,6 +183,17 @@ Measured into a stereo test load on a 12-bit oscilloscope (1 MSa/s raw captures,
     On Unit A (17 tones, 200 Hz-20 kHz):
   - Single `-12.0 dB` RBJ peak @ `1000 Hz`, `Q = 2.0`: `0.179 dB` RMS error when designed for `48,000 Hz`, dropping to **`0.030 dB` RMS** (`0.055 dB` max; `-12.011 dB` @ 1 kHz) when designed for `48,980 Hz`.
   - 3-stage cascade (`+4 dB` low-shelf @ 300 Hz, `-10 dB` peak @ 1500 Hz `Q = 3`, `-6 dB` high-shelf @ 4 kHz): `0.121 dB` RMS at `48,000 Hz`, dropping to **`0.0235 dB` RMS** (`0.056 dB` max) at `48,980 Hz`.
+- **Signal chain & headroom:** measured at 1 kHz (`−1.0 dBFS` input) on Unit A:
+
+  ```text
+  USB Audio (48 kHz) → DL ASRC (~48.7-49.0 kHz) → 7-band biquad EQ (0x0B)
+    → 0 dBFS output saturation → USB FU2 volume (−60..0 dB) & EU 0x17 (−6 dB) → DAC/amp
+  ```
+
+  - **Hardware volume (`FU2`) sits *after* the EQ:** boosting `+5 dB` at `−1 dBFS` hard-clipped (`THD = −15.0 dB`, `H3 = −15.1 dB`), and lowering ALSA volume by `−6 dB` or `−12 dB` preserved the same `−15.3`/`−15.4 dB` clipping distortion scaled down.
+    `--eq-preamp` (or upstream digital attenuation) is therefore mandatory whenever a PEQ curve boosts above 0 dB.
+  - **EU mode (`0x17`) also sits *after* the EQ:** boosting `+5 dB` in `0x0B` with EU ON hard-clipped at the EU ON full-scale ceiling (`THD = −15.0 dB`) rather than reaching EU OFF voltage (`+5.77 dB` at `−7 dBFS` into the 33 Ω load).
+  - **Inter-stage headroom:** compensating boost-then-cut stages (net `0 dB`) stayed completely clean (`THD = −38.1 dB`) up through **`+12.0 dBFS`** intermediate level and clipped immediately at **`+12.5 dBFS`** (`THD = −31.1 dB`), showing **exactly 2 guard bits (`+12.04 dB`, `4×` full scale)** between biquad stages, with clean hard saturation (no wrap-around) at the cascade output.
 - **Built-in Apple presets (`0x0A` `0..4`, mode `2`):**
   - `P0`, `P1`, `P2`: flat (`±0.06 dB`, 200 Hz-20 kHz).
   - `P3`: flat below 1 kHz, with upper-mid/treble dips at **`3 kHz` (`−2.93 dB`)** and **`9 kHz` (`−4.16 dB`)** (`−2.37 dB` @ 8 kHz).
