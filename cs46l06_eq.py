@@ -86,7 +86,9 @@ def _check_stable(a1: float, a2: float) -> None:
         raise ValueError(f"Unstable IIR poles (a1={a1:.6f}, a2={a2:.6f})")
 
 
-def biquad_coeffs(spec: FilterSpec, fs: float = DEFAULT_DSP_RATE) -> tuple[float, ...]:
+def biquad_coeffs(
+    spec: FilterSpec, fs: float = DEFAULT_DSP_RATE
+) -> tuple[float, float, float, float, float]:
     """Return normalized (b0, b1, b2, a1, a2) with a0 == 1 for an RBJ filter spec."""
     if not (math.isfinite(fs) and fs > 0):
         raise ValueError(f"Invalid sample rate {fs}")
@@ -102,11 +104,11 @@ def biquad_coeffs(spec: FilterSpec, fs: float = DEFAULT_DSP_RATE) -> tuple[float
     alpha = sw / (2.0 * spec.q)
 
     if spec.kind == "pk":
-        amp = 10.0 ** (spec.gain_db / 40.0)
+        amp = math.pow(10.0, spec.gain_db / 40.0)
         b0, b1, b2 = 1.0 + alpha * amp, -2.0 * cw, 1.0 - alpha * amp
         a0, a1, a2 = 1.0 + alpha / amp, -2.0 * cw, 1.0 - alpha / amp
     elif spec.kind == "ls":
-        amp = 10.0 ** (spec.gain_db / 40.0)
+        amp = math.pow(10.0, spec.gain_db / 40.0)
         two_sqrt_a_alpha = 2.0 * math.sqrt(amp) * alpha
         b0 = amp * ((amp + 1.0) - (amp - 1.0) * cw + two_sqrt_a_alpha)
         b1 = 2.0 * amp * ((amp - 1.0) - (amp + 1.0) * cw)
@@ -115,7 +117,7 @@ def biquad_coeffs(spec: FilterSpec, fs: float = DEFAULT_DSP_RATE) -> tuple[float
         a1 = -2.0 * ((amp - 1.0) + (amp + 1.0) * cw)
         a2 = (amp + 1.0) + (amp - 1.0) * cw - two_sqrt_a_alpha
     elif spec.kind == "hs":
-        amp = 10.0 ** (spec.gain_db / 40.0)
+        amp = math.pow(10.0, spec.gain_db / 40.0)
         two_sqrt_a_alpha = 2.0 * math.sqrt(amp) * alpha
         b0 = amp * ((amp + 1.0) + (amp - 1.0) * cw + two_sqrt_a_alpha)
         b1 = -2.0 * amp * ((amp - 1.0) + (amp + 1.0) * cw)
@@ -156,12 +158,12 @@ def encode_bank(
     if len(specs) > stages:
         raise ValueError(f"Slot supports at most {stages} biquad stages, got {len(specs)}")
 
-    # Convert each filter into normalized floating-point stages or raw Q2.30 words.
-    encoded: list[list[int] | list[float]] = []
+    # Convert each filter into normalized floating-point stages or raw Q2.30 tuples.
+    encoded: list[list[float] | tuple[int, int, int, int, int]] = []
     for spec in specs:
         if spec.kind == "q30":
             assert spec.raw_words is not None
-            encoded.append(list(spec.raw_words))
+            encoded.append(spec.raw_words)
         else:
             b0, b1, b2, a1, a2 = biquad_coeffs(spec, fs)
             encoded.append([b0, b1, -a1, -a2, b2])
@@ -169,13 +171,12 @@ def encode_bank(
         encoded.append([1.0, 0.0, 0.0, 0.0, 0.0])
 
     # Fold preamp and any per-stage Q2.30 numerator overflow across floating-point stages.
-    float_indices = [i for i, st in enumerate(encoded) if isinstance(st[0], float)]
-    if preamp_db != 0.0 and not float_indices:
+    float_stages = [st for st in encoded if isinstance(st, list)]
+    if preamp_db != 0.0 and not float_stages:
         raise ValueError("Cannot apply --eq-preamp when every stage is raw q30")
-    remaining = 10.0 ** (preamp_db / 20.0) if preamp_db != 0.0 else 1.0
+    remaining = math.pow(10.0, preamp_db / 20.0) if preamp_db != 0.0 else 1.0
     limit = 1.99
-    for idx in float_indices:
-        st = encoded[idx]
+    for st in float_stages:
         peak_b = max(abs(st[0]), abs(st[1]), abs(st[4]))
         if peak_b > limit:
             scale = limit / peak_b
@@ -184,28 +185,26 @@ def encode_bank(
             st[4] *= scale  # b2
             remaining /= scale
 
-    if remaining != 1.0 and float_indices:
+    if remaining != 1.0 and float_stages:
         if remaining < 1.0:
-            st = encoded[float_indices[0]]
+            st = float_stages[0]
             st[0] *= remaining
             st[1] *= remaining
             st[4] *= remaining
         else:
             rem = remaining
-            for _ in range(len(float_indices)):
+            for _ in range(len(float_stages)):
                 if rem <= 1.0 + 1e-12:
                     break
                 elig = [
-                    idx
-                    for idx in float_indices
-                    if max(abs(encoded[idx][0]), abs(encoded[idx][1]), abs(encoded[idx][4]))
-                    < limit - 1e-9
+                    st
+                    for st in float_stages
+                    if max(abs(st[0]), abs(st[1]), abs(st[4])) < limit - 1e-9
                 ]
                 if not elig:
                     break
-                share = rem ** (1.0 / len(elig))
-                for idx in elig:
-                    st = encoded[idx]
+                share = math.pow(rem, 1.0 / len(elig))
+                for st in elig:
                     peak_b = max(abs(st[0]), abs(st[1]), abs(st[4]), 1e-12)
                     step = min(share, limit / peak_b)
                     st[0] *= step
@@ -213,25 +212,25 @@ def encode_bank(
                     st[4] *= step
                     rem /= step
             if rem > 1.0 + 1e-6:
-                st = encoded[float_indices[0]]
+                st = float_stages[0]
                 st[0] *= rem
                 st[1] *= rem
                 st[4] *= rem
 
     words: list[int] = []
-    for st in encoded:
-        if isinstance(st[0], int):
-            words.extend(int(w) for w in st)
+    for stage in encoded:
+        if isinstance(stage, tuple):
+            words.extend(stage)
         else:
-            words.extend(_to_q30(float(v)) for v in st)
+            words.extend(_to_q30(v) for v in stage)
     return words
 
 
-def _log_freq_grid(count: int = 120, fs: float = DEFAULT_DSP_RATE) -> list[float]:
+def log_freq_grid(count: int = 120, fs: float = DEFAULT_DSP_RATE) -> list[float]:
     hi = min(20000.0, 0.49 * fs)
     if count <= 1:
         return [20.0]
-    return [20.0 * ((hi / 20.0) ** (k / (count - 1))) for k in range(count)]
+    return [20.0 * math.pow(hi / 20.0, k / (count - 1)) for k in range(count)]
 
 
 def frequency_response_db(
@@ -283,7 +282,7 @@ def float_frequency_response_db(
 
 def max_gain_db(words: Sequence[int], fs: float = DEFAULT_DSP_RATE) -> float:
     """Estimate peak passband gain (20 Hz to 20 kHz) of a Q2.30 biquad bank."""
-    return max(frequency_response_db(words, _log_freq_grid(120, fs), fs))
+    return max(frequency_response_db(words, log_freq_grid(120, fs), fs))
 
 
 def recommended_preamp_db(
@@ -294,7 +293,7 @@ def recommended_preamp_db(
     """Return a <= 0 dB preamp (0.1 dB steps) preventing >0 dBFS passband peaks."""
     if not specs:
         return 0.0
-    peak = max(float_frequency_response_db(specs, _log_freq_grid(240, fs), fs=fs))
+    peak = max(float_frequency_response_db(specs, log_freq_grid(240, fs), fs=fs))
     if peak <= 0.0:
         return 0.0
     return -math.ceil(peak * 10.0) / 10.0
@@ -380,7 +379,7 @@ def parse_apo_entries(
             if not enabled:
                 continue
             raise ValueError(f"Line {lineno}: unsupported filter type {raw_kind!r}")
-        params = {k.lower(): float(v) for k, v in _APO_PARAM_RE.findall(rest)}
+        params = {m.group(1).lower(): float(m.group(2)) for m in _APO_PARAM_RE.finditer(rest)}
         if "fc" not in params:
             if not enabled:
                 continue

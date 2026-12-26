@@ -1,0 +1,9 @@
+[tool.ruff]
+line-length = 100
+
+[tool.basedpyright]
+typeCheckingMode = "strict"
+exclude = ["bin"]
+reportExplicitAny = "warning"
+reportUninitializedInstanceVariable = "error"
+reportUnusedParameter = "warning"

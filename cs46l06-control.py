@@ -25,6 +25,8 @@ Static reconstruction from AppleUSBAudio 640.12, usbaudiod 750.4 and
 UARPUpdaterServiceDFU 1207.140.2 (macOS 15.6.1).
 """
 
+from __future__ import annotations
+
 import argparse
 import contextlib
 import ctypes
@@ -39,6 +41,11 @@ import stat
 import struct
 import sys
 import time
+from collections.abc import Generator, Mapping, Sequence
+from typing import TYPE_CHECKING, Protocol, TypedDict
+
+if TYPE_CHECKING:
+    import cs46l06_eq as eq_dsp_mod
 
 APPLE = (0x05AC, 0x110A)
 APPLE_DFU = (0x05AC, 0xF01A)
@@ -91,7 +98,7 @@ DRIVER = struct.Struct("@I256s")
 DC = struct.Struct("@II256s")
 
 
-def ioc(direction, number, size=0):
+def ioc(direction: int, number: int, size: int = 0) -> int:
     return direction << 30 | size << 16 | ord("U") << 8 | number
 
 
@@ -105,26 +112,66 @@ CONNECT = ioc(0, 23)
 DISCONNECT_CLAIM = ioc(2, 27, DC.size)
 
 
+class _EqDsp(Protocol):
+    SLOTS: dict[str, tuple[int, int, int, bool]]
+
+    def max_gain_db(self, words: Sequence[int], fs: float = ...) -> float: ...
+    def build_preset_frame(self, slot: str, preset_id: int) -> bytes: ...
+    def build_load_frames(self, slot: str, words: Sequence[int]) -> list[bytes]: ...
+    def build_mode_frame(self, slot: str, mode: int) -> bytes: ...
+
+
+class _EqOptsRequired(TypedDict):
+    eq_dsp: _EqDsp
+    slot: str
+
+
+class EqOpts(_EqOptsRequired, total=False):
+    preset: int
+    specs: list[eq_dsp_mod.FilterSpec]
+    words: list[int]
+    preamp: float
+    rate: float
+
+
+class _ControlArgs(argparse.Namespace):
+    action: str = "list"
+    device: str | None = None
+    termux: str | None = None
+    fd: int | None = None
+    su: bool = False
+    detach: bool = False
+    config3: bool = False
+    eq_slot: str = "48k"
+    eq_preset: int | None = None
+    eq_peq: list[str] | None = None
+    eq_file: str | None = None
+    eq_preamp: float | None = None
+    eq_rate: float | None = None
+    trace: bool = False
+
+
 class Error(Exception):
     pass
 
 
-def note(message):
+def note(message: object) -> None:
     print("# " + str(message), flush=True)
 
 
-def warn(message):
+def warn(message: object) -> None:
     print("# " + str(message), file=sys.stderr, flush=True)
 
 
-def word(data, pos=0):
-    return struct.unpack_from("<H", data, pos)[0]
+def word(data: bytes, pos: int = 0) -> int:
+    return int(struct.unpack_from("<H", data, pos)[0])
 
 
-def describe(data, allowed=(APPLE,)):
+def describe(data: bytes, allowed: Sequence[tuple[int, int]] = (APPLE,)) -> str:
     if len(data) != 18 or data[:2] != b"\x12\x01":
         raise Error("Invalid USB device descriptor.")
-    ids = struct.unpack_from("<HH", data, 8)
+    vid, pid = struct.unpack_from("<HH", data, 8)
+    ids = (int(vid), int(pid))
     if ids not in allowed:
         expected = " or ".join(f"{v:04x}:{p:04x}" for v, p in allowed)
         raise Error(f"Only Apple {expected} is supported. Refusing {ids[0]:04x}:{ids[1]:04x}.")
@@ -134,7 +181,7 @@ def describe(data, allowed=(APPLE,)):
     return f"{ids[0]:04x}:{ids[1]:04x}{tag} bcdDevice={data[13]:02x}.{data[12]:02x} configurations={data[17]}"
 
 
-def node(path, flags):
+def node(path: str, flags: int) -> int:
     if not USB_PATH.fullmatch(path):
         raise Error("Expected a USB node such as /dev/bus/usb/001/002.")
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -146,14 +193,15 @@ def node(path, flags):
     return fd
 
 
-def verify_fd(fd):
+def verify_fd(fd: int) -> None:
     st = os.fstat(fd)
     if not stat.S_ISCHR(st.st_mode) or os.major(st.st_rdev) != 189:
         raise Error("Expected a Linux usbfs device FD (major 189).")
 
 
-def discover(list_only, target_ids=(APPLE,)):
-    found, denied = [], 0
+def discover(list_only: bool, target_ids: Sequence[tuple[int, int]] = (APPLE,)) -> str:
+    found: list[str] = []
+    denied = 0
     # Reading a usbfs file obtains cached descriptors, without detaching drivers.
     for path in sorted(glob.glob("/dev/bus/usb/[0-9]*/*")):
         if not USB_PATH.fullmatch(path):
@@ -169,13 +217,15 @@ def discover(list_only, target_ids=(APPLE,)):
             continue
         except (OSError, Error):
             continue
-        if len(desc) == 18 and struct.unpack_from("<HH", desc, 8) in target_ids:
-            found.append(path)
-            note(f"{path}  {describe(desc, target_ids)}")
+        if len(desc) == 18:
+            vid, pid = struct.unpack_from("<HH", desc, 8)
+            if (int(vid), int(pid)) in target_ids:
+                found.append(path)
+                note(f"{path}  {describe(desc, target_ids)}")
     if denied:
         note(f"{denied} USB nodes inaccessible.")
     if not found:
-        if target_ids == (APPLE_DFU,):
+        if tuple(target_ids) == (APPLE_DFU,):
             raise Error("No accessible 05ac:f01a DFU device found.")
         raise Error(
             "No accessible 05ac:110a. Insert the 3.5 mm cable, reconnect USB, "
@@ -187,7 +237,16 @@ def discover(list_only, target_ids=(APPLE,)):
 
 
 class Config:
-    def __init__(self, raw):
+    number: int
+    classes: dict[int, int]
+    streams: set[int]
+    dfu: int | None
+    ac: int | None
+    protocol: int | None
+    category: int | None
+    volume_channels: list[int]
+
+    def __init__(self, raw: bytes) -> None:
         if len(raw) < 9 or raw[:2] != b"\x09\x02" or word(raw, 2) != len(raw) or not raw[5]:
             raise Error("Bad configuration descriptor.")
         self.number = raw[5]
@@ -233,28 +292,40 @@ class Config:
         if len(self.classes) != raw[4]:
             raise Error("Inconsistent interface count.")
 
-    def check_audio(self):
+    def check_audio(self) -> int:
         if self.ac is None or self.protocol not in (0x20, 0x30):
             raise Error(
                 f"Configuration {self.number} lacks a UAC2/3 AudioControl interface. "
                 "Insert the 3.5 mm cable before connecting USB."
             )
+        return self.ac
 
 
 class USB:
-    def __init__(self, fd, trace=False):
+    fd: int
+    trace: bool
+
+    def __init__(self, fd: int, trace: bool = False) -> None:
         self.fd = fd
         self.trace = trace
 
-    def ioctl(self, code, payload):
-        return fcntl.ioctl(self.fd, code, bytearray(payload), True)
+    def ioctl(self, code: int, payload: bytes) -> int:
+        return int(fcntl.ioctl(self.fd, code, bytearray(payload), True))
 
-    def transfer(self, bm, req, value, index, length, data=None):
+    def transfer(
+        self,
+        bm: int,
+        req: int,
+        value: int,
+        index: int,
+        length: int,
+        data: bytes | None = None,
+    ) -> bytes:
         read = bool(bm & 128)
         if read != (data is None) or (data is not None and len(data) != length):
             raise Error("Bad control transfer parameters.")
         buf = ctypes.create_string_buffer(length)
-        if not read:
+        if data is not None:
             buf.raw = data
         header = SETUP.pack(bm, req, value, index, length)
         ctrl = CTRL.pack(bm, req, value, index, length, 1500, ctypes.addressof(buf))
@@ -277,10 +348,10 @@ class USB:
             raise Error(f"Short transfer {header.hex(' ')}: {n}/{length}, got {result.hex()}")
         return result
 
-    def configurations(self, allowed=(APPLE,)):
+    def configurations(self, allowed: Sequence[tuple[int, int]] = (APPLE,)) -> dict[int, Config]:
         dev = self.transfer(0x80, 6, 0x0100, 0, 18)
         note(describe(dev, allowed))
-        result = {}
+        result: dict[int, Config] = {}
         for i in range(dev[17]):
             hdr = self.transfer(0x80, 6, 0x0200 + i, 0, 9)
             total = word(hdr, 2)
@@ -292,10 +363,10 @@ class USB:
             result[cfg.number] = cfg
         return result
 
-    def current(self):
+    def current(self) -> int:
         return self.transfer(0x80, 8, 0, 0, 1)[0]
 
-    def driver(self, iface):
+    def driver(self, iface: int) -> str | None:
         d = bytearray(DRIVER.pack(iface, b""))
         try:
             fcntl.ioctl(self.fd, GETDRIVER, d, True)
@@ -303,32 +374,33 @@ class USB:
             if exc.errno == errno.ENODATA:
                 return None
             raise
-        return DRIVER.unpack(d)[1].split(b"\0", 1)[0].decode("ascii", "replace")
+        raw_name = bytes(DRIVER.unpack(d)[1])
+        return raw_name.split(b"\0", 1)[0].decode("ascii", "replace")
 
-    def claim(self, iface, owner):
+    def claim(self, iface: int, owner: str | None) -> None:
         if owner is None:
             self.ioctl(CLAIM, struct.pack("@I", iface))
         else:
             # Atomic compare-and-claim prevents disconnecting a different driver.
             self.ioctl(DISCONNECT_CLAIM, DC.pack(iface, 1, owner.encode("ascii")))
 
-    def release(self, iface):
+    def release(self, iface: int) -> None:
         self.ioctl(RELEASE, struct.pack("@I", iface))
 
-    def reconnect(self, iface):
+    def reconnect(self, iface: int) -> None:
         self.ioctl(IOCTL, NESTED.pack(iface, CONNECT, 0))
 
-    def select(self, number):
+    def select(self, number: int) -> None:
         self.ioctl(SETCONFIG, struct.pack("@I", number))
 
 
-def owners(usb, cfg):
+def owners(usb: USB, cfg: Config) -> dict[int, str | None]:
     return {i: usb.driver(i) for i in sorted(cfg.classes)}
 
 
-def rebind(usb, saved):
+def rebind(usb: USB, saved: Mapping[int, str | None]) -> None:
     # Probing AC may bind the other interfaces in the entire audio function.
-    missing = []
+    missing: list[str] = []
     for iface, driver in saved.items():
         if not driver:
             continue
@@ -348,7 +420,7 @@ def rebind(usb, saved):
         note("USB interface owners restored. Checking playback separately.")
 
 
-def change_configuration(usb, src, dest):
+def change_configuration(usb: USB, src: Config, dest: Config) -> None:
     """Linux rejects SETCONFIGURATION while any interface is claimed."""
     if usb.current() != src.number:
         raise Error("The active configuration changed unexpectedly.")
@@ -371,7 +443,7 @@ def change_configuration(usb, src, dest):
         raise Error("USB configuration did not change as expected.")
 
 
-def check_pcm(fd, cfg):
+def check_pcm(fd: int, cfg: Config) -> None:
     # Match the usbfs fd, even if ALSA assigned a different card number.
     dev = os.fstat(fd).st_rdev
     root = os.path.realpath(f"/sys/dev/char/{os.major(dev)}:{os.minor(dev)}")
@@ -392,12 +464,14 @@ def check_pcm(fd, cfg):
 
 
 @contextlib.contextmanager
-def session(usb, original, target, detach):
-    original.check_audio()
-    target.check_audio()
+def session(
+    usb: USB, original: Config, target: Config, detach: bool
+) -> Generator[None, None, None]:
+    orig_ac = original.check_audio()
+    target_ac = target.check_audio()
     switch = original.number != target.number
     saved = owners(usb, original)
-    if not detach and (saved[original.ac] or switch):
+    if not detach and (saved[orig_ac] or switch):
         raise Error(
             "Interface is in use or configuration change requested. Stop audio "
             "and add --detach to allow temporary driver detachment."
@@ -413,18 +487,18 @@ def session(usb, original, target, detach):
         note("Configuration 3 experiment. Returning to the original config can reset EU mode.")
     if usb.current() != original.number:
         raise Error("Device configuration changed. Retry with playback stopped.")
-    if saved[original.ac] not in (None, AUDIO):
-        raise Error(f"Refusing to detach {saved[original.ac]} on the AudioControl interface.")
+    if saved[orig_ac] not in (None, AUDIO):
+        raise Error(f"Refusing to detach {saved[orig_ac]} on the AudioControl interface.")
     claimed = False
     try:
         if switch:
             change_configuration(usb, original, target)
-        owner = usb.driver(target.ac)
+        owner = usb.driver(target_ac)
         if owner not in (None, AUDIO) or (owner and not detach):
             raise Error(f"Refusing to take AudioControl from {owner}.")
         if owner:
-            note(f"Temporarily detaching {owner} at interface {target.ac}.")
-        usb.claim(target.ac, owner)
+            note(f"Temporarily detaching {owner} at interface {target_ac}.")
+        usb.claim(target_ac, owner)
         claimed = True
         # A stale AudioStreaming claim makes snd-usb-audio skip PCM creation.
         # Release those claims while AC is still held by usbfs.
@@ -442,10 +516,10 @@ def session(usb, original, target, detach):
             raise Error("Device configuration changed during claim.")
         yield
     finally:
-        problems = []
+        problems: list[str] = []
         if claimed:
             try:
-                usb.release(target.ac)
+                usb.release(target_ac)
             except OSError as exc:
                 problems.append(f"release: {exc}")
         try:
@@ -457,9 +531,9 @@ def session(usb, original, target, detach):
                     usb.select(original.number)
                 if usb.current() != original.number:
                     raise Error("Original configuration could not be restored.")
-            if switch or saved[original.ac] == AUDIO:
+            if switch or saved[orig_ac] == AUDIO:
                 rebind(usb, saved)
-                if saved[original.ac] == AUDIO:
+                if saved[orig_ac] == AUDIO:
                     check_pcm(usb.fd, original)
         except (Error, OSError) as exc:
             problems.append(f"restore: {exc}")
@@ -471,7 +545,7 @@ def session(usb, original, target, detach):
                 raise Error(text)
 
 
-def _prepare_eq(opts):
+def _prepare_eq(opts: _ControlArgs) -> EqOpts | None:
     """Validate EQ arguments and return a dict ready for CS46.execute()."""
     if opts.action not in EQ_ACTIONS:
         return None
@@ -484,9 +558,11 @@ def _prepare_eq(opts):
     preamp = opts.eq_preamp or 0.0
     try:
         if opts.action == "eq-preset":
+            assert opts.eq_preset is not None
             eq_dsp.build_preset_frame(slot, opts.eq_preset)
             return {"eq_dsp": eq_dsp, "slot": slot, "preset": opts.eq_preset}
         if opts.action == "eq-peq":
+            assert opts.eq_peq is not None
             specs = [eq_dsp.parse_filter_spec(s) for s in opts.eq_peq]
             _, _, stages, _ = eq_dsp.SLOTS[slot]
             words = eq_dsp.encode_bank(specs, stages=stages, preamp_db=preamp, fs=rate)
@@ -499,6 +575,7 @@ def _prepare_eq(opts):
                 "rate": rate,
             }
         if opts.action == "eq-file":
+            assert opts.eq_file is not None
             with open(opts.eq_file, encoding="utf-8") as f:
                 file_preamp, specs = eq_dsp.parse_apo_text(f.read())
             preamp += file_preamp
@@ -518,23 +595,29 @@ def _prepare_eq(opts):
 
 
 class CS46:
-    def __init__(self, usb, cfg):
+    usb: USB
+    cfg: Config
+    _ac: int
+
+    def __init__(self, usb: USB, cfg: Config) -> None:
         self.usb, self.cfg = usb, cfg
+        assert cfg.ac is not None
+        self._ac = cfg.ac
 
-    def read(self, offset):
+    def read(self, offset: int) -> bytes:
         size = 64 if offset == BOX else 8
-        return self.usb.transfer(0xA1, 3, offset, self.cfg.ac, size)
+        return self.usb.transfer(0xA1, 3, offset, self._ac, size)
 
-    def write(self, offset, payload):
-        self.usb.transfer(0x21, 3, offset, self.cfg.ac, len(payload), payload)
+    def write(self, offset: int, payload: bytes) -> None:
+        self.usb.transfer(0x21, 3, offset, self._ac, len(payload), payload)
 
-    def identify(self):
+    def identify(self) -> bytes:
         value = self.read(ID)
         if value != CHIP:
             raise Error(f"Unexpected chip response {value!r}. No mailbox write allowed.")
         return value
 
-    def send_frame(self, frame, expected_size=None):
+    def send_frame(self, frame: bytes, expected_size: int | None = None) -> bytes:
         if len(frame) != 64:
             raise Error(f"Expected 64-byte HVCI frame, got {len(frame)}.")
         op = frame[1]
@@ -564,18 +647,18 @@ class CS46:
             raise Error(f"Invalid response length for {op:#04x}: {reply.hex(' ')}")
         return reply[8:]
 
-    def command(self, op, argument=0):
+    def command(self, op: int, argument: int = 0) -> bytes:
         frame = struct.pack("<BBH", 1, op, argument).ljust(64, b"\0")
         return self.send_frame(frame)
 
-    def levels(self):
+    def levels(self) -> None:
         if not self.cfg.volume_channels:
             note("No recognized UAC2 FU2 playback volume in this configuration.")
         for ch in self.cfg.volume_channels:
-            selector, unit = 0x200 | ch, 0x200 | self.cfg.ac
+            selector, unit = 0x200 | ch, 0x200 | self._ac
             try:
                 raw = self.usb.transfer(0xA1, 1, selector, unit, 2)
-                level = struct.unpack("<h", raw)[0]
+                level = int(struct.unpack("<h", raw)[0])
                 value = "-inf" if level == -32768 else f"{level / 256:.3f}"
                 note(f"FU2 ch{ch} playback gain {value} dB.")
             except (OSError, Error) as exc:
@@ -592,7 +675,7 @@ class CS46:
             except (OSError, Error) as exc:
                 warn(f"Optional volume range read failed: {exc}")
 
-    def _execute_eq(self, action, eq_opts):
+    def _execute_eq(self, action: str, eq_opts: EqOpts) -> None:
         eq_dsp = eq_opts["eq_dsp"]
         slot = eq_opts["slot"]
         _, pair_idx, stages, _ = eq_dsp.SLOTS[slot]
@@ -614,6 +697,7 @@ class CS46:
             return
 
         if action == "eq-preset":
+            assert "preset" in eq_opts
             preset = eq_opts["preset"]
             self.send_frame(eq_dsp.build_preset_frame(slot, preset), expected_size=0)
             self.send_frame(eq_dsp.build_mode_frame(slot, 2), expected_size=4)
@@ -628,6 +712,9 @@ class CS46:
             note(f"Slot {slot}: activated built-in EQ preset {preset} (mode 2).")
             return
 
+        assert (
+            "specs" in eq_opts and "words" in eq_opts and "preamp" in eq_opts and "rate" in eq_opts
+        )
         specs = eq_opts["specs"]
         words = eq_opts["words"]
         preamp = eq_opts["preamp"]
@@ -652,7 +739,7 @@ class CS46:
             f"{preamp_note} (mode 4): {summary}."
         )
 
-    def execute(self, action, eq_opts=None):
+    def execute(self, action: str, eq_opts: EqOpts | None = None) -> None:
         if action in ("probe", "diag"):
             self.levels()
         note(f"CS46L06 ID {self.identify()!r}.")
@@ -668,6 +755,7 @@ class CS46:
         if self.read(STATE) != READY:
             raise Error("Mailbox did not enter the expected state.")
         if action in EQ_ACTIONS:
+            assert eq_opts is not None
             self._execute_eq(action, eq_opts)
             return
         if action == "diag":
@@ -680,7 +768,7 @@ class CS46:
             try:
                 eq = self.command(0x0D)
                 modes = {0: "default", 1: "flat", 2: "preset", 4: "custom"}
-                parts = []
+                parts: list[str] = []
                 for name, off in (
                     ("EQ48Flat", 0),
                     ("EQ192Flat", 5),
@@ -715,6 +803,7 @@ class CS46:
         if result[0] not in (0, 1):
             raise Error("Ambiguous default flags. Not issuing 0x17.")
         requested = default if action == "restore" else SWITCH[action]
+        assert requested is not None
         label = "ON" if requested else "OFF"
         note(f"Requesting EU mode {label}.")
         try:
@@ -725,7 +814,7 @@ class CS46:
         note(f"0x17 acknowledged for EU mode {label}. Verify analogue output separately.")
 
 
-def operate_dfu(usb, action):
+def operate_dfu(usb: USB, action: str) -> None:
     configs = usb.configurations(allowed=(APPLE_DFU,))
     active = usb.current()
     if active not in configs:
@@ -770,12 +859,12 @@ def operate_dfu(usb, action):
             pass
 
 
-def operate(fd, opts):
+def operate(fd: int, opts: _ControlArgs, eq_opts: EqOpts | None = None) -> None:
     usb = USB(fd, opts.trace)
     if opts.action in DFU_ACTIONS:
         operate_dfu(usb, opts.action)
         return
-    allowed = (APPLE, APPLE_DFU) if opts.action == "list" else (APPLE,)
+    allowed: Sequence[tuple[int, int]] = (APPLE, APPLE_DFU) if opts.action == "list" else (APPLE,)
     configs = usb.configurations(allowed=allowed)
     active = usb.current()
     for num, cfg in configs.items():
@@ -792,7 +881,7 @@ def operate(fd, opts):
     if active not in configs:
         raise Error("No recognized active configuration. Reconnect with the cable inserted.")
     original = configs[active]
-    original.check_audio()
+    orig_ac = original.check_audio()
     note(f"Current driver bindings: {owners(usb, original)}")
     if opts.config3 and 3 not in configs:
         raise Error("This device has no configuration 3.")
@@ -800,16 +889,16 @@ def operate(fd, opts):
     if opts.action == "repair":
         if not opts.detach or opts.config3:
             raise Error("Use --detach repair without --config3.")
-        if usb.driver(original.ac) != AUDIO or not original.streams:
+        if usb.driver(orig_ac) != AUDIO or not original.streams:
             raise Error("Repair requires bound AudioControl and AudioStreaming descriptors.")
         with session(usb, original, original, True):
             note("Reprobing audio only. No mailbox commands.")
         return
     with session(usb, original, target, opts.detach):
-        CS46(usb, target).execute(opts.action, eq_opts=getattr(opts, "_eq", None))
+        CS46(usb, target).execute(opts.action, eq_opts=eq_opts)
 
 
-def launch(opts):
+def launch(opts: _ControlArgs) -> None:
     """Re-exec under root or termux-usb. Never elevate implicitly."""
     argv = [os.path.abspath(sys.executable), os.path.abspath(__file__), opts.action]
     for name in ("config3", "detach", "trace"):
@@ -849,7 +938,7 @@ def launch(opts):
         os.execvp("su", ["su", "-c", command])
 
 
-def tone():
+def tone() -> None:
     """Create (but never play) a 30-second stereo, half-scale reference signal."""
     import math
     import wave
@@ -865,7 +954,7 @@ def tone():
     note(f"Created {filename} (1 kHz, -6.02 dBFS stereo, 30 s). No playback started.")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__,
         allow_abbrev=False,
@@ -953,7 +1042,7 @@ def main():
         action="store_true",
         help="print class transfers in wire order and decoded mailbox status on stderr",
     )
-    opts = parser.parse_args()
+    opts = parser.parse_args(namespace=_ControlArgs())
     if opts.action == "tone":
         if (
             opts.su
@@ -991,7 +1080,7 @@ def main():
         "eq-file",
     ):
         parser.error("--eq-preamp and --eq-rate require eq-peq or eq-file")
-    opts._eq = _prepare_eq(opts)
+    eq_opts = _prepare_eq(opts)
     if opts.config3 and (not opts.detach or opts.action in ("list", *DFU_ACTIONS)):
         parser.error("--config3 requires --detach and an audio device action")
     if opts.su and (opts.termux or opts.fd is not None):
@@ -1016,6 +1105,7 @@ def main():
         verify_fd(opts.fd)
         fd = os.dup(opts.fd)
     else:
+        target_ids: Sequence[tuple[int, int]]
         if opts.action == "list":
             target_ids = (APPLE, APPLE_DFU)
         elif opts.action in DFU_ACTIONS:
@@ -1031,7 +1121,7 @@ def main():
         mask = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
         old = signal.pthread_sigmask(signal.SIG_BLOCK, mask)
         try:
-            operate(fd, opts)
+            operate(fd, opts, eq_opts=eq_opts)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, old)
     finally:

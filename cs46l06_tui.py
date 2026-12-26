@@ -15,15 +15,15 @@ import math
 import os
 import struct
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import ClassVar, Protocol, cast
 
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.screen import ModalScreen
@@ -176,7 +176,7 @@ class SlotEditorState:
         specs = self.active_specs()
         if not specs:
             return self.preamp_db
-        freqs = eq_dsp._log_freq_grid(200, self.dsp_rate)
+        freqs = eq_dsp.log_freq_grid(200, self.dsp_rate)
         return max(
             eq_dsp.float_frequency_response_db(
                 specs, freqs, preamp_db=self.preamp_db, fs=self.dsp_rate
@@ -311,17 +311,51 @@ class TuiState:
         )
 
 
+class ReplyHeaderProto(Protocol):
+    @property
+    def argument(self) -> int: ...
+    @property
+    def size(self) -> int: ...
+
+
+class HidProtocol(Protocol):
+    PROTOCOL_VERSION: bytes
+    DEVICE_INFO: bytes
+    DFU_IDS: bytes
+    JACK_PRESENCE: bytes
+    QUERY: bytes
+    EQ_STATUS: bytes
+    HEADSET_ID: bytes
+    DISABLE_EQ: bytes
+
+    @property
+    def GAIN(self) -> Mapping[str, bytes]: ...
+
+    def exchange(
+        self,
+        fd: int,
+        request: bytes,
+        seconds: float,
+        verbose: bool,
+        *,
+        expected_size: int | None = None,
+        pre_wait: float = 0.2,
+    ) -> tuple[ReplyHeaderProto, bytes]: ...
+
+
 class AdapterSession:
     """Thin HVCI protocol wrapper around an already-verified hidraw FD."""
 
-    def __init__(self, proto: Any, fd: int, device_path: str, *, seconds: float = 2.0) -> None:
+    def __init__(
+        self, proto: HidProtocol, fd: int, device_path: str, *, seconds: float = 2.0
+    ) -> None:
         self.proto, self.fd, self.seconds = proto, fd, seconds
         self.info = AdapterInfo(device_path=device_path)
 
     def _xchg(
         self, request: bytes, *, expected_size: int | None = None, pre_wait: float = 0.005
-    ) -> tuple[Any, bytes]:
-        return self.proto._exchange(
+    ) -> tuple[ReplyHeaderProto, bytes]:
+        return self.proto.exchange(
             self.fd, request, self.seconds, False, expected_size=expected_size, pre_wait=pre_wait
         )
 
@@ -502,8 +536,8 @@ class FrequencyPlot(Widget):
             super().__init__()
             self.commit = commit
 
-    def __init__(self, state: TuiState, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
+    def __init__(self, state: TuiState, *, id: str | None = None) -> None:
+        super().__init__(id=id)
         self.state = state
         self._y_range: tuple[float, float] = (-18.0, 12.0)
         self._drag_y_range: tuple[float, float] | None = None
@@ -511,6 +545,10 @@ class FrequencyPlot(Widget):
         self._hover: tuple[int, int] | None = None
         self._hover_band: int | None = None
         self._last_click: tuple[float, int, int] | None = None
+
+    @property
+    def drag_y_range(self) -> tuple[float, float] | None:
+        return self._drag_y_range
 
     def _geometry(self) -> tuple[int, int, float, float, float, float]:
         plot_w = max(10, self.content_size.width - 5)
@@ -581,7 +619,7 @@ class FrequencyPlot(Widget):
 
     def _px_to_freq_db(self, px: int, py: int) -> tuple[float, float]:
         plot_w, plot_h, lo_hz, hi_hz, y_min, y_max = self._geometry()
-        freq = lo_hz * ((hi_hz / lo_hz) ** (px / max(1, plot_w - 1)))
+        freq = lo_hz * math.pow(hi_hz / lo_hz, px / max(1, plot_w - 1))
         y_db = y_max - (py / max(1, plot_h - 1)) * (y_max - y_min)
         return freq, y_db
 
@@ -817,7 +855,7 @@ class FrequencyPlot(Widget):
 
 
 class EuModeModal(ModalScreen[bool | None]):
-    BINDINGS: ClassVar = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "dismiss(None)"),
         Binding("1", "dismiss(True)"),
         Binding("2", "dismiss(False)"),
@@ -850,7 +888,7 @@ class EuModeModal(ModalScreen[bool | None]):
 
 
 class PresetModal(ModalScreen[int | None]):
-    BINDINGS: ClassVar = [Binding("escape", "dismiss(None)")]
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "dismiss(None)")]
 
     def __init__(self, slot: str, current_preset: int) -> None:
         super().__init__()
@@ -879,7 +917,7 @@ class PresetModal(ModalScreen[int | None]):
 
 
 class PathModal(ModalScreen[str | None]):
-    BINDINGS: ClassVar = [Binding("escape", "dismiss(None)")]
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "dismiss(None)")]
 
     def __init__(self, title: str, initial: str) -> None:
         super().__init__()
@@ -906,7 +944,10 @@ class PathModal(ModalScreen[str | None]):
 
 
 class HelpModal(ModalScreen[None]):
-    BINDINGS: ClassVar = [Binding("escape", "dismiss(None)"), Binding("q", "dismiss(None)")]
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "dismiss(None)"),
+        Binding("q", "dismiss(None)"),
+    ]
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="modal-card"):
@@ -981,7 +1022,7 @@ class CS46L06App(App[None]):
     .modal-buttons Button { margin-left: 1; }
     """
 
-    BINDINGS: ClassVar = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("f1", "help", "Help", priority=True),
         Binding("question_mark", "help", "Help", show=False),
         Binding("f2", "apply_eq", "Apply", priority=True),
@@ -1040,11 +1081,11 @@ class CS46L06App(App[None]):
                         yield Input(
                             value=f"{self.state.current.dsp_rate:g}", id="rate-input", compact=True
                         )
-                    yield DataTable(id="bands-table", cursor_type="row", zebra_stripes=True)
+                    yield DataTable[Text](id="bands-table", cursor_type="row", zebra_stripes=True)
                     with Horizontal(classes="bar"):
                         yield Label("#1", id="band-idx")
                         yield Checkbox("On", value=False, id="band-on", compact=True)
-                        yield Select(
+                        yield Select[str](
                             [(k.upper(), k) for k in FILTER_TYPES],
                             value=self.state.selected_band.kind
                             if self.state.selected_band.kind in FILTER_TYPES
@@ -1087,11 +1128,14 @@ class CS46L06App(App[None]):
                         yield Button("Refresh", id="btn-refresh", compact=True)
         yield Footer()
 
+    def _bands_table(self) -> DataTable[Text]:
+        return cast("DataTable[Text]", self.query_one("#bands-table", DataTable))
+
     def on_mount(self) -> None:
         self.query_one("#adapter-card").border_title = "Adapter Info"
         self.query_one("#eu-card").border_title = "EU Volume Limit (0x17)"
         self.query_one("#actions-card").border_title = "EQ & Hardware"
-        table = self.query_one("#bands-table", DataTable)
+        table = self._bands_table()
         table.add_columns("#", "State", "Type", "Freq (Hz)", "Gain (dB)", "Q")
         self._sync_all()
         table.focus()
@@ -1120,7 +1164,7 @@ class CS46L06App(App[None]):
                 rate_in.value = f"{slot.dsp_rate:g}"
             self.query_one("#live-check", Checkbox).value = self.state.live_apply
 
-        table = self.query_one("#bands-table", DataTable)
+        table = self._bands_table()
         with self.prevent(DataTable.RowHighlighted):
             table.clear()
             for idx, band in enumerate(slot.bands):
@@ -1166,7 +1210,7 @@ class CS46L06App(App[None]):
         with self.prevent(Checkbox.Changed, Select.Changed, Input.Changed):
             self.query_one("#band-on", Checkbox).value = band.enabled
             if band.kind in FILTER_TYPES:
-                self.query_one("#band-type", Select).value = band.kind
+                cast("Select[str]", self.query_one("#band-type", Select)).value = band.kind
             is_raw, has_gain = band.kind == "q30", band.kind in GAIN_TYPES
             for wid, disabled, val in (
                 ("#band-fc", is_raw, "raw" if is_raw else f"{band.freq_hz:g}"),
@@ -1295,7 +1339,7 @@ class CS46L06App(App[None]):
             return
         self.state.current.dirty = True
         self._after_dsp_edit()
-        self.query_one("#bands-table", DataTable).focus()
+        self._bands_table().focus()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id or ""
@@ -1303,7 +1347,7 @@ class CS46L06App(App[None]):
             self.state.select_slot(bid.removeprefix("slot-"))
             self._sync_all()
             return
-        handlers: dict[str, Any] = {
+        handlers: dict[str, Callable[[], object]] = {
             "btn-auto-pre": self.action_auto_preamp,
             "fc-dec": lambda: self.action_nudge("freq", -1),
             "fc-inc": lambda: self.action_nudge("freq", 1),
@@ -1327,10 +1371,10 @@ class CS46L06App(App[None]):
         if fn := handlers.get(bid):
             fn()
 
-    def on_key(self, event: Any) -> None:
+    def on_key(self, event: events.Key) -> None:
         if isinstance(self.focused, Input):
             if event.key == "escape":
-                self.query_one("#bands-table", DataTable).focus()
+                self._bands_table().focus()
                 event.stop()
             return
         if event.character and event.character in "1234567":
@@ -1484,7 +1528,7 @@ class CS46L06App(App[None]):
 
 
 def run_tui(
-    proto: Any,
+    proto: HidProtocol,
     fd: int,
     device_path: Path | str,
     seconds: float = 2.0,

@@ -323,8 +323,8 @@ All 228 still returned `-1` with payload `00` at arguments 0 and 1, and with pay
 ## Development & license
 
 ```sh
-make format   # ruff format --line-length 100
-make check    # ruff check . && python3 -m unittest -v test_cs46l06.py
+make format   # ruff format (line-length 100 via pyproject.toml)
+make check    # ruff check . && basedpyright . && python3 -m unittest -v test_cs46l06.py
 ```
 
 Licensed under the **GNU Affero General Public License v3.0 or later** ([LICENSE](LICENSE)).

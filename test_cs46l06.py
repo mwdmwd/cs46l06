@@ -1,13 +1,17 @@
+from __future__ import annotations
+
 import asyncio
 import fcntl
 import io
 import struct
 import tempfile
 import unittest
+from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from importlib import import_module
 from pathlib import Path
-from unittest.mock import Mock, patch
+from typing import Protocol, cast
+from unittest.mock import patch
 
 import cs46l06
 import cs46l06_eq as eq_dsp
@@ -16,7 +20,95 @@ import hid_descriptor as hid
 try:
     import cs46l06_tui as tui
 except ModuleNotFoundError:
-    tui = None  # type: ignore[assignment]
+    tui = None
+
+
+class _ConfigProto(Protocol):
+    number: int
+    ac: int | None
+    dfu: int | None
+    classes: dict[int, int]
+    volume_channels: list[int]
+
+
+class _CS46Proto(Protocol):
+    def command(self, op: int, argument: int = 0) -> bytes: ...
+    def execute(self, action: str, eq_opts: dict[str, object] | None = None) -> None: ...
+
+
+class _ControlModule(Protocol):
+    CHIP: bytes
+    LOCKED: bytes
+    READY: bytes
+    BOX: int
+    Error: type[Exception]
+
+    def Config(self, raw: bytes) -> _ConfigProto: ...
+    def CS46(self, usb: _FakeUSB, cfg: _ConfigProto | _FakeConfig) -> _CS46Proto: ...
+    def operate_dfu(self, usb: _FakeUSB, action: str) -> None: ...
+
+
+def _control() -> _ControlModule:
+    return cast("_ControlModule", import_module("cs46l06-control"))
+
+
+class _FakeConfig:
+    ac: int = 0
+    volume_channels: list[int]
+
+    def __init__(self, ac: int = 0) -> None:
+        self.ac = ac
+        self.volume_channels = []
+
+
+class _FakeUSB:
+    trace: bool
+
+    def __init__(
+        self,
+        responses: Sequence[bytes | None] = (),
+        *,
+        configs: dict[int, _ConfigProto] | None = None,
+        current_cfg: int = 1,
+        trace: bool = False,
+    ) -> None:
+        self._responses = iter(responses)
+        self._configs = configs or {}
+        self._current = current_cfg
+        self.trace = trace
+        self.transfers: list[tuple[int, int, int, int, int, bytes | None]] = []
+        self.claims: list[tuple[int, str | None]] = []
+        self.releases: list[int] = []
+
+    def transfer(
+        self,
+        bm: int,
+        req: int,
+        value: int,
+        index: int,
+        length: int,
+        data: bytes | None = None,
+    ) -> bytes:
+        self.transfers.append((bm, req, value, index, length, data))
+        resp = next(self._responses)
+        return b"" if resp is None else resp
+
+    def configurations(self, allowed: Sequence[tuple[int, int]] = ()) -> dict[int, _ConfigProto]:
+        del allowed
+        return self._configs
+
+    def current(self) -> int:
+        return self._current
+
+    def driver(self, _iface: int) -> str | None:
+        return None
+
+    def claim(self, iface: int, owner: str | None) -> None:
+        self.claims.append((iface, owner))
+
+    def release(self, iface: int) -> None:
+        self.releases.append(iface)
+
 
 # The two HID interfaces on the A2155.
 VENDOR = bytes.fromhex("""
@@ -126,7 +218,7 @@ class DescriptorTests(unittest.TestCase):
             self.assertEqual(cs46l06.devices(), [Path("/dev/hidraw1")])
 
     def test_verify_open_node(self) -> None:
-        def ioctl(fd: int, request: int, buf: bytearray, mutate: bool) -> None:
+        def ioctl(_fd: int, request: int, buf: bytearray, _mutate: bool) -> None:
             if request == cs46l06.HIDIOCGRAWINFO:
                 struct.pack_into("=IHH", buf, 0, 3, 0x05AC, product)
             elif request == cs46l06.HIDIOCGRDESCSIZE:
@@ -158,10 +250,14 @@ class CommandTests(unittest.TestCase):
     HEADSET = bytes.fromhex("02 09 00 00 01 00 04 00 00 00 00 00") + bytes(52)
     EQ = bytes.fromhex("02 0c 00 00 01 00 04 00 01 01 01 01") + bytes(52)
 
-    def command(self, mode: str, *replies: bytes) -> str:
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
         self.sent: list[bytes] = []
 
-        def write(fd: int, data: bytes) -> int:
+    def command(self, mode: str, *replies: bytes) -> str:
+        self.sent = []
+
+        def write(_fd: int, data: bytes) -> int:
             self.sent.append(data)
             return len(data)
 
@@ -216,7 +312,7 @@ class CommandTests(unittest.TestCase):
             self.command("eq-status", bytes.fromhex("02 0d") + self.EQ[2:])
 
     def test_signed_status_diagnostics(self) -> None:
-        control = import_module("cs46l06-control")
+        control = _control()
         for raw, status in ((0xFFFF, -1), (0xFFFE, -2), (0xFFFD, -3), (0x8000, -32768), (0, 0)):
             with self.subTest(raw=raw):
                 reply = self.FACTORY[:4] + struct.pack("<H", raw) + bytes(58)
@@ -225,10 +321,9 @@ class CommandTests(unittest.TestCase):
                     self.command("query", reply)
                 self.assertEqual(self.sent, [cs46l06.QUERY])
 
-                usb = Mock(trace=False)
-                usb.transfer.side_effect = [control.CHIP, None, reply[:8]]
+                usb = _FakeUSB([control.CHIP, None, reply[:8]])
                 with self.assertRaisesRegex(control.Error, expected):
-                    control.CS46(usb, Mock(ac=0)).command(0x33)
+                    control.CS46(usb, _FakeConfig(ac=0)).command(0x33)
 
     def test_only_status_is_signed(self) -> None:
         header = cs46l06.ReplyHeader.unpack(bytes.fromhex("02 19 ff ff fe ff 00 80"))
@@ -237,8 +332,8 @@ class CommandTests(unittest.TestCase):
     def test_cl_diagnostic(self) -> None:
         reply = bytes.fromhex("02 02 4c 43 01 00 00 00") + bytes(56)
         with (
-            patch.object(cs46l06.select, "select", side_effect=[([42], [], []), ([], [], [])]),
-            patch.object(cs46l06.os, "read", return_value=reply),
+            patch("cs46l06.select.select", side_effect=[([42], [], []), ([], [], [])]),
+            patch("cs46l06.os.read", return_value=reply),
             redirect_stdout(io.StringIO()) as raw,
             redirect_stderr(io.StringIO()) as diagnostic,
         ):
@@ -289,7 +384,7 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("deadbeef", output)
 
     def test_uac2_trrs_fu2_volume_channels(self) -> None:
-        control = import_module("cs46l06-control")
+        control = _control()
         # UAC2 config with FU2 sourced from Mixer Unit 8 (TRRS headset sidetone topology).
         ac_if = bytes.fromhex("09 04 00 00 01 01 01 20 00")
         ac_hdr = bytes.fromhex("09 24 01 00 02 04 20 00 00")
@@ -300,7 +395,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(cfg.volume_channels, [1, 2])
 
     def test_dfu_control_helpers(self) -> None:
-        control = import_module("cs46l06-control")
+        control = _control()
         dfu_cfg = control.Config(
             bytes.fromhex(
                 "09 02 1b 00 01 01 00 80 32 09 04 00 00 00 fe 01 02 00 09 21 0f 64 00 00 10 01 01"
@@ -308,38 +403,26 @@ class CommandTests(unittest.TestCase):
         )
         self.assertEqual(dfu_cfg.dfu, 0)
 
-        usb = Mock()
-        usb.configurations.return_value = {1: dfu_cfg}
-        usb.current.return_value = 1
-        usb.driver.return_value = None
-        usb.transfer.side_effect = [b"\x02", bytes.fromhex("00 fa 00 00 02 00")]
+        usb = _FakeUSB([b"\x02", bytes.fromhex("00 fa 00 00 02 00")], configs={1: dfu_cfg})
         with redirect_stdout(io.StringIO()) as out:
             control.operate_dfu(usb, "dfu-status")
         self.assertIn("DFU_GETSTATE: dfuIDLE (2)", out.getvalue())
         self.assertIn("status=OK (0), state=dfuIDLE (2), poll=250 ms", out.getvalue())
-        usb.claim.assert_called_once_with(0, None)
-        usb.release.assert_called_once_with(0)
+        self.assertEqual(usb.claims, [(0, None)])
+        self.assertEqual(usb.releases, [0])
 
-        usb_exit = Mock()
-        usb_exit.configurations.return_value = {1: dfu_cfg}
-        usb_exit.current.return_value = 1
-        usb_exit.driver.return_value = None
-        usb_exit.transfer.side_effect = [b"\x02", b""]
+        usb_exit = _FakeUSB([b"\x02", b""], configs={1: dfu_cfg})
         with redirect_stdout(io.StringIO()) as out:
             control.operate_dfu(usb_exit, "dfu-exit")
-        self.assertEqual(usb_exit.transfer.call_args_list[-1].args, (0x21, 7, 0, 0, 0, b""))
+        self.assertEqual(usb_exit.transfers[-1], (0x21, 7, 0, 0, 0, b""))
         self.assertIn("DFU_DETACH_TO_APP acknowledged", out.getvalue())
 
-        usb_err = Mock()
-        usb_err.configurations.return_value = {1: dfu_cfg}
-        usb_err.current.return_value = 1
-        usb_err.driver.return_value = None
-        usb_err.transfer.side_effect = [b"\x0a"]
+        usb_err = _FakeUSB([b"\x0a"], configs={1: dfu_cfg})
         with self.assertRaisesRegex(control.Error, "dfuERROR.*Refusing DFU_DETACH_TO_APP"):
             control.operate_dfu(usb_err, "dfu-exit")
 
     def test_control_eq_commands_over_uac_mem(self) -> None:
-        control = import_module("cs46l06-control")
+        control = _control()
         ack_0b = bytes.fromhex("02 0b 00 00 01 00 00 00") + bytes(56)
         ack_0a = bytes.fromhex("02 0a 00 00 01 00 00 00") + bytes(56)
         ack_0c = bytes.fromhex("02 0c 00 00 01 00 04 00 01 01 01 01") + bytes(52)
@@ -353,7 +436,7 @@ class CommandTests(unittest.TestCase):
         # 1. eq-peq sends 3x 0x0B + 0x0C (mode 4) + 0x0D readback over UAC MEM 'HC'.
         spec = eq_dsp.parse_filter_spec("pk:1000:-12:2")
         words = eq_dsp.encode_bank([spec], stages=7, preamp_db=0.0, fs=48980.0)
-        eq_opts = {
+        eq_opts: dict[str, object] = {
             "eq_dsp": eq_dsp,
             "slot": "48k",
             "specs": [spec],
@@ -361,75 +444,80 @@ class CommandTests(unittest.TestCase):
             "preamp": 0.0,
             "rate": 48980.0,
         }
-        usb = Mock(trace=False)
-        usb.transfer.side_effect = [
-            control.CHIP,
-            control.LOCKED,
-            None,
-            control.READY,
-            control.CHIP,
-            None,
-            ack_0b,
-            control.CHIP,
-            None,
-            ack_0b,
-            control.CHIP,
-            None,
-            ack_0b,
-            control.CHIP,
-            None,
-            ack_0c,
-            control.CHIP,
-            None,
-            bytes(status_custom),
-        ]
+        usb = _FakeUSB(
+            [
+                control.CHIP,
+                control.LOCKED,
+                None,
+                control.READY,
+                control.CHIP,
+                None,
+                ack_0b,
+                control.CHIP,
+                None,
+                ack_0b,
+                control.CHIP,
+                None,
+                ack_0b,
+                control.CHIP,
+                None,
+                ack_0c,
+                control.CHIP,
+                None,
+                bytes(status_custom),
+            ]
+        )
         with redirect_stdout(io.StringIO()) as out:
-            control.CS46(usb, Mock(ac=0)).execute("eq-peq", eq_opts=eq_opts)
+            control.CS46(usb, _FakeConfig(ac=0)).execute("eq-peq", eq_opts=eq_opts)
         self.assertIn("Slot 48k: loaded 1/7 biquads @ 48980 Hz (mode 4)", out.getvalue())
         box_writes = [
-            c.args[5] for c in usb.transfer.call_args_list if c.args[:3] == (0x21, 3, control.BOX)
+            data
+            for bm, req, val, _, _, data in usb.transfers
+            if (bm, req, val) == (0x21, 3, control.BOX) and data is not None
         ]
         self.assertEqual([f[1] for f in box_writes], [0x0B, 0x0B, 0x0B, 0x0C, 0x0D])
 
         # 2. eq-preset stages 0x0A + commits mode 2 + verifies 0x0D.
-        usb_p = Mock(trace=False)
-        usb_p.transfer.side_effect = [
-            control.CHIP,
-            control.READY,
-            None,
-            control.READY,
-            control.CHIP,
-            None,
-            ack_0a,
-            control.CHIP,
-            None,
-            ack_0c,
-            control.CHIP,
-            None,
-            bytes(status_preset),
-        ]
+        usb_p = _FakeUSB(
+            [
+                control.CHIP,
+                control.READY,
+                None,
+                control.READY,
+                control.CHIP,
+                None,
+                ack_0a,
+                control.CHIP,
+                None,
+                ack_0c,
+                control.CHIP,
+                None,
+                bytes(status_preset),
+            ]
+        )
         with redirect_stdout(io.StringIO()) as out:
-            control.CS46(usb_p, Mock(ac=0)).execute(
+            control.CS46(usb_p, _FakeConfig(ac=0)).execute(
                 "eq-preset", eq_opts={"eq_dsp": eq_dsp, "slot": "48k", "preset": 4}
             )
         self.assertIn("Slot 48k: activated built-in EQ preset 4 (mode 2)", out.getvalue())
 
         # 3. eq-flat commits mode 1 + verifies 0x0D.
-        usb_f = Mock(trace=False)
-        usb_f.transfer.side_effect = [
-            control.CHIP,
-            control.READY,
-            None,
-            control.READY,
-            control.CHIP,
-            None,
-            ack_0c,
-            control.CHIP,
-            None,
-            bytes(status_flat),
-        ]
+        usb_f = _FakeUSB(
+            [
+                control.CHIP,
+                control.READY,
+                None,
+                control.READY,
+                control.CHIP,
+                None,
+                ack_0c,
+                control.CHIP,
+                None,
+                bytes(status_flat),
+            ]
+        )
         with redirect_stdout(io.StringIO()) as out:
-            control.CS46(usb_f, Mock(ac=0)).execute(
+            control.CS46(usb_f, _FakeConfig(ac=0)).execute(
                 "eq-flat", eq_opts={"eq_dsp": eq_dsp, "slot": "48k"}
             )
         self.assertIn("Slot 48k: set to flat EQ (mode 1)", out.getvalue())
@@ -438,7 +526,7 @@ class CommandTests(unittest.TestCase):
         reply = bytes.fromhex("02 02 4c 43 01 00 00 00") + bytes(56)
         with (
             patch.object(cs46l06, "receive", return_value=iter([reply])),
-            patch.object(cs46l06.os, "write") as write,
+            patch("cs46l06.os.write") as write,
             self.assertRaisesRegex(RuntimeError, "Skipping write.*'CL'"),
         ):
             cs46l06.transact(42, cs46l06.QUERY, 2, False)
@@ -534,7 +622,7 @@ class EqDspTests(unittest.TestCase):
         replies = [ack_0b, ack_0b, ack_0b, ack_0c, bytes(status_0d)]
         sent: list[bytes] = []
 
-        def write(fd: int, data: bytes) -> int:
+        def write(_fd: int, data: bytes) -> int:
             sent.append(data)
             return len(data)
 
@@ -564,7 +652,7 @@ class EqDspTests(unittest.TestCase):
         status_0d[8], status_0d[9] = (2, 4)
         sent: list[bytes] = []
 
-        def write(fd: int, data: bytes) -> int:
+        def write(_fd: int, data: bytes) -> int:
             sent.append(data)
             return len(data)
 
@@ -614,6 +702,7 @@ class TuiTests(unittest.TestCase):
 
     @unittest.skipIf(tui is None, "textual not installed")
     def test_tui_state_editing_and_slots(self) -> None:
+        assert tui is not None
         state = tui.TuiState()
         self.assertEqual(state.active_slot, "48k")
         self.assertEqual(len(state.current.bands), 7)
@@ -658,6 +747,7 @@ class TuiTests(unittest.TestCase):
 
     @unittest.skipIf(tui is None, "textual not installed")
     def test_plot_renderer_braille_and_clipping(self) -> None:
+        assert tui is not None
         specs = [eq_dsp.parse_filter_spec("pk:1000:+6:2")]
         grid_hi, _, _, peak_hi = tui.render_response_plot(
             specs, 40, 8, preamp_db=0.0, fs=48800.0, selected_freq=1000.0
@@ -678,6 +768,7 @@ class TuiTests(unittest.TestCase):
 
     @unittest.skipIf(tui is None, "textual not installed")
     def test_adapter_session_and_textual_pilot(self) -> None:
+        assert tui is not None
         ver = bytes.fromhex("02 00 06 01 01 00 00 00") + bytes(56)
         info_payload = bytes(32) + bytes.fromhex("00 05 06 02 00 00 00 00")
         dev_info = bytes.fromhex("02 07 00 00 01 00 28 00") + info_payload + bytes(16)
@@ -704,7 +795,7 @@ class TuiTests(unittest.TestCase):
         ]
         sent: list[bytes] = []
 
-        def write(fd: int, data: bytes) -> int:
+        def write(_fd: int, data: bytes) -> int:
             sent.append(data)
             return len(data)
 
@@ -723,6 +814,7 @@ class TuiTests(unittest.TestCase):
             state = tui.TuiState(info)
 
             async def exercise_app() -> None:
+                assert tui is not None
                 async with tui.CS46L06App(session, state).run_test(size=(100, 28)) as pilot:
                     await pilot.click("#gain-inc")
                     await pilot.click("#btn-auto-pre")
@@ -745,6 +837,7 @@ class TuiTests(unittest.TestCase):
 
     @unittest.skipIf(tui is None, "textual not installed")
     def test_curve_direct_mouse_editing(self) -> None:
+        assert tui is not None
         from textual import events
 
         info = tui.AdapterInfo(device_path="/dev/hidraw99", firmware="2.6.5.0", jack_raw=1)
@@ -756,6 +849,7 @@ class TuiTests(unittest.TestCase):
         state.current.bands[0].gain_db = 4.0
 
         async def exercise_curve() -> None:
+            assert tui is not None
             async with tui.CS46L06App(session, state).run_test(size=(120, 32)) as pilot:
                 await pilot.pause()
                 plot = pilot.app.query_one("#plot", tui.FrequencyPlot)
@@ -767,7 +861,7 @@ class TuiTests(unittest.TestCase):
                 await pilot.pause()
                 self.assertGreater(state.current.bands[0].freq_hz, 500.0)
                 self.assertLess(state.current.bands[0].gain_db, 0.0)
-                self.assertIsNone(plot._drag_y_range)
+                self.assertIsNone(plot.drag_y_range)
 
                 # 2. Ctrl+click open space -> spawns next free band (index 1) as PK at high freq.
                 await pilot.mouse_down("#plot", offset=(22, 3), control=True)

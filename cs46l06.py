@@ -9,6 +9,8 @@ setting (0x17) and hardware EQ state (0x0A-0x0D) reset on USB power loss.
 Lower the playback volume before disabling EU mode.
 """
 
+from __future__ import annotations
+
 import argparse
 import fcntl
 import os
@@ -19,7 +21,7 @@ import sys
 import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import cs46l06_eq as eq_dsp
 import hid_descriptor as hid
@@ -60,6 +62,19 @@ HIDIOCGINPUT64 = 0xC040480A
 HID_MAX_DESCRIPTOR_SIZE = 4096
 
 
+class _CliArgs(argparse.Namespace):
+    mode: str | None = None
+    eq_preset: int | None = None
+    eq_peq: list[str] | None = None
+    eq_file: Path | None = None
+    eq_slot: str = "48k"
+    eq_preamp: float | None = None
+    eq_rate: float | None = None
+    device: Path | None = None
+    verbose: bool = False
+    seconds: int | None = None
+
+
 class ReplyHeader(NamedTuple):
     report_id: int
     opcode: int
@@ -68,8 +83,9 @@ class ReplyHeader(NamedTuple):
     size: int
 
     @classmethod
-    def unpack(cls, frame: bytes | bytearray) -> "ReplyHeader":
-        return cls(*struct.unpack_from("<BBHhH", frame))
+    def unpack(cls, frame: bytes | bytearray) -> ReplyHeader:
+        report_id, opcode, argument, status, size = struct.unpack_from("<BBHhH", frame)
+        return cls(int(report_id), int(opcode), int(argument), int(status), int(size))
 
     def __str__(self) -> str:
         hint = (
@@ -114,7 +130,7 @@ def matches_descriptor(desc: bytes | bytearray) -> bool:
 
 
 def devices() -> list[Path]:
-    candidates = []
+    candidates: list[Path] = []
     for dev in HIDROOT.glob("0003:05AC:110A.*"):
         if matches_descriptor((dev / "report_descriptor").read_bytes()):
             for node in (dev / "hidraw").glob("hidraw[0-9]*"):
@@ -184,7 +200,7 @@ def receive(
         yield frame
 
 
-def _exchange(
+def exchange(
     fd: int,
     request: bytes,
     seconds: float,
@@ -236,7 +252,7 @@ def transact(
     expected_size: int | None = None,
     pre_wait: float = 0.2,
 ) -> bytes:
-    reply, frame = _exchange(
+    reply, frame = exchange(
         fd, request, seconds, verbose, expected_size=expected_size, pre_wait=pre_wait
     )
     return frame[8 : 8 + reply.size]
@@ -293,7 +309,7 @@ def run(
         # change on a control-pipe read or on data from a previous invocation.
         buf = bytearray(64)
         buf[0] = 2
-        n = fcntl.ioctl(fd, HIDIOCGINPUT64, buf, True)
+        n = int(fcntl.ioctl(fd, HIDIOCGINPUT64, buf, True))
         if not 0 < n <= 64:
             raise RuntimeError(f"Unexpected GET_REPORT length {n}")
         print(f"GET_REPORT [{n}], possibly stale:", buf[:n].hex(" "))
@@ -301,9 +317,9 @@ def run(
             print("Possibly stale.", ReplyHeader.unpack(buf), file=sys.stderr)
         return
     if mode == "info":
-        ver_reply, _ = _exchange(fd, PROTOCOL_VERSION, seconds, verbose)
+        ver_reply, _ = exchange(fd, PROTOCOL_VERSION, seconds, verbose)
         dev_info = transact(fd, DEVICE_INFO, seconds, verbose)
-        _, dfu_frame = _exchange(fd, DFU_IDS, seconds, verbose)
+        _, dfu_frame = exchange(fd, DFU_IDS, seconds, verbose)
         jack = transact(fd, JACK_PRESENCE, seconds, verbose)
         factory = transact(fd, QUERY, seconds, verbose)
         eq = transact(fd, EQ_STATUS, seconds, verbose)
@@ -311,7 +327,7 @@ def run(
         # Offsets 32-35 hold build, release, minor, major (reversed bcdDevice nibbles).
         fw = ".".join(str(b) for b in reversed(dev_info[32:36]))
         dfu_vid, dfu_pid = struct.unpack_from("<II", dfu_frame, 8)
-        tail_bcd = struct.unpack_from("<H", dfu_frame, 16)[0]
+        tail_bcd = int(struct.unpack_from("<H", dfu_frame, 16)[0])
         bcd_note = (
             f", trailing bcdDevice {tail_bcd >> 8:02x}.{tail_bcd & 0xFF:02x}" if tail_bcd else ""
         )
@@ -496,7 +512,7 @@ def main() -> int:
         metavar="N",
         help="listen time per reply, 1-60 seconds (default 5 passive, 2 active)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(namespace=_CliArgs())
     if args.eq_preset is not None:
         args.mode = "eq-preset"
     elif args.eq_peq is not None:
@@ -504,51 +520,54 @@ def main() -> int:
     elif args.eq_file is not None:
         args.mode = "eq-file"
     is_tty = sys.stdin.isatty() and sys.stdout.isatty()
-    args.mode = resolve_default_mode(args.mode, is_tty=is_tty)
+    mode = resolve_default_mode(args.mode, is_tty=is_tty)
 
-    eq_mode = args.mode in ("eq-preset", "eq-peq", "eq-file", "tui")
+    eq_mode = mode in ("eq-preset", "eq-peq", "eq-file", "tui")
     if args.eq_slot != "48k" and not eq_mode:
         parser.error("--eq-slot requires --eq-preset, --eq-peq, --eq-file, or --tui")
-    if args.eq_preamp is not None and args.mode not in ("eq-peq", "eq-file"):
+    if args.eq_preamp is not None and mode not in ("eq-peq", "eq-file"):
         parser.error("--eq-preamp requires --eq-peq or --eq-file")
-    if args.eq_rate is not None and args.mode not in ("eq-peq", "eq-file", "tui"):
+    if args.eq_rate is not None and mode not in ("eq-peq", "eq-file", "tui"):
         parser.error("--eq-rate requires --eq-peq, --eq-file, or --tui")
-    if args.mode == "tui" and not is_tty:
+    if mode == "tui" and not is_tty:
         raise RuntimeError("--tui requires an interactive terminal (TTY).")
 
     eq_specs: list[eq_dsp.FilterSpec] = []
     eq_preamp = args.eq_preamp or 0.0
     eq_rate = eq_dsp.DEFAULT_DSP_RATE if args.eq_rate is None else args.eq_rate
     try:
-        if args.mode == "eq-preset":
+        if mode == "eq-preset":
+            assert args.eq_preset is not None
             eq_dsp.build_preset_frame(args.eq_slot, args.eq_preset)
-        elif args.mode == "eq-peq":
+        elif mode == "eq-peq":
+            assert args.eq_peq is not None
             eq_specs = [eq_dsp.parse_filter_spec(s) for s in args.eq_peq]
             _, _, stages, _ = eq_dsp.SLOTS[args.eq_slot]
             eq_dsp.encode_bank(eq_specs, stages=stages, preamp_db=eq_preamp, fs=eq_rate)
-        elif args.mode == "eq-file":
+        elif mode == "eq-file":
+            assert args.eq_file is not None
             file_preamp, eq_specs = eq_dsp.parse_apo_text(args.eq_file.read_text(encoding="utf-8"))
             eq_preamp += file_preamp
             _, _, stages, _ = eq_dsp.SLOTS[args.eq_slot]
             eq_dsp.encode_bank(eq_specs, stages=stages, preamp_db=eq_preamp, fs=eq_rate)
-        elif args.mode == "tui" and not 8000.0 <= eq_rate <= 192000.0:
+        elif mode == "tui" and not 8000.0 <= eq_rate <= 192000.0:
             raise ValueError("DSP sample rate must be in [8000, 192000] Hz")
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
 
     candidates = devices()
-    if args.mode == "list":
+    if mode == "list":
         if args.device:
             parser.error("--list cannot be combined with --device")
         for path in candidates:
             print(path)
         return 0 if candidates else 1
     node = locate(candidates, args.device)
-    flags = os.O_RDONLY if args.mode in ("listen", "get-input") else os.O_RDWR
+    flags = os.O_RDONLY if mode in ("listen", "get-input") else os.O_RDWR
     fd = os.open(node, flags | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         verify(fd)
-        if args.mode == "tui":
+        if mode == "tui":
             try:
                 import cs46l06_tui
             except ModuleNotFoundError as exc:
@@ -560,7 +579,7 @@ def main() -> int:
                 raise
 
             cs46l06_tui.run_tui(
-                sys.modules[__name__],
+                cast("cs46l06_tui.HidProtocol", sys.modules[__name__]),
                 fd,
                 node,
                 seconds=args.seconds or 2,
@@ -572,8 +591,8 @@ def main() -> int:
             print(f"{node}: 05ac:110a vendor HID", file=sys.stderr, flush=True)
         run(
             fd,
-            args.mode,
-            args.seconds or (5 if args.mode == "listen" else 2),
+            mode,
+            args.seconds or (5 if mode == "listen" else 2),
             args.verbose,
             eq_slot=args.eq_slot,
             eq_preset=args.eq_preset,
